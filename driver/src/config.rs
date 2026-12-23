@@ -54,8 +54,14 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text =
             fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-        let config: Config =
-            toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+        let config: Config = toml::from_str(&text).map_err(|error| {
+            anyhow!(
+                "invalid {} at line {}: {}",
+                path.display(),
+                line_number(&text, &error),
+                reason(&error)
+            )
+        })?;
         config
             .validate()
             .with_context(|| format!("invalid {}", path.display()))?;
@@ -90,15 +96,31 @@ impl Secrets {
         }
         let mut text = String::new();
         file.read_to_string(&mut text).with_context(unreadable)?;
-        // The parser's error quotes the file, so only its position is kept.
-        toml::from_str(&text).map_err(|error: toml::de::Error| {
-            let start = error.span().map_or(0, |span| span.start);
-            let line = text[..start].matches('\n').count() + 1;
+        toml::from_str(&text).map_err(|error| {
             anyhow!(
-                "invalid {} at line {line}: expected only the strings bot_token and webhook_url",
-                path.display()
+                "invalid {} at line {}: expected only the strings bot_token and webhook_url",
+                path.display(),
+                line_number(&text, &error)
             )
         })
+    }
+}
+
+// Displaying a parser error quotes the file, which may contain a credential.
+fn line_number(text: &str, error: &toml::de::Error) -> usize {
+    let start = error.span().map_or(0, |span| span.start);
+    text[..start].matches('\n').count() + 1
+}
+
+/// The error's message, which may name a key, but without the value that some messages quote.
+fn reason(error: &toml::de::Error) -> String {
+    let message = error.message();
+    if !message.starts_with("invalid type: ") && !message.starts_with("invalid value: ") {
+        return message.into();
+    }
+    match message.rsplit_once(", expected ") {
+        Some((_, expected)) => format!("expected {expected}"),
+        None => "invalid value".into(),
     }
 }
 
@@ -232,6 +254,50 @@ mod tests {
         }
         let error = load_config(&format!("typo = 1\n{EXAMPLE}")).unwrap_err();
         assert!(format!("{error:#}").contains("typo"));
+    }
+
+    #[test]
+    fn config_errors_do_not_echo_values() {
+        let channel = "channel_id = 123456789012345678";
+        assert!(EXAMPLE.contains(channel));
+        for (line, expected) in [
+            ("channel_id = \"hunter2\"", "expected u64"),
+            ("channel_id = \"hunter2, expected hunter2\"", "expected u64"),
+            ("channel_id = \"\"\"\nhunter2\"\"\"", "expected u64"),
+            ("channel_id = [\"hunter2\"]", "expected u64"),
+            ("channel_id = hunter2", "string values must be quoted"),
+            ("channel_id = \"hunter2", "invalid basic string"),
+            ("channel_id = 1\nbot_token = \"hunter2\"", "`bot_token`"),
+            ("channel_id = 1 \"hunter2\"", ""),
+            ("hunter2", "key with no value"),
+        ] {
+            let error = load_config(&EXAMPLE.replace(channel, line)).unwrap_err();
+            for text in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(!text.contains("hunter2"), "{text}");
+                assert!(text.contains(expected), "{text}");
+                assert!(text.contains("file.toml"), "{text}");
+            }
+        }
+        // Numbers and booleans are quoted by the parser as well.
+        for value in ["74656", "-74656", "74656.5"] {
+            let text = EXAMPLE.replace("health_url = ", &format!("health_url = {value} #"));
+            let error = format!("{:?}", load_config(&text).unwrap_err());
+            assert!(!error.contains("74656"), "{error}");
+            assert!(error.contains("expected a string"), "{error}");
+        }
+    }
+
+    #[test]
+    fn config_errors_point_at_the_line() {
+        let index = EXAMPLE
+            .lines()
+            .position(|line| line.starts_with("channel_id"));
+        let line = format!("line {}:", index.unwrap() + 1);
+        for wrong in ["channel_id = \"1\" #", "channel_id == ", "chanel_id = "] {
+            let error = load_config(&EXAMPLE.replace("channel_id = ", wrong)).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(&line), "{error}");
+        }
     }
 
     #[test]
