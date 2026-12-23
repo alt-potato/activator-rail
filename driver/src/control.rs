@@ -24,6 +24,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("server-start", "Start the server"),
     ("server-stop", "Stop the server"),
+    (
+        "server-stop-and-wait",
+        "Stop the server if it is running, and wait until it has exited",
+    ),
     ("server-restart", "Restart the server"),
     (
         "server-restart-if-empty",
@@ -55,6 +59,7 @@ pub enum Command {
     Status,
     ServerStart,
     ServerStop,
+    ServerStopAndWait,
     ServerRestart,
     ServerRestartIfEmpty,
     ServerCommand(String),
@@ -86,6 +91,7 @@ impl Command {
             "status" => alone(Command::Status),
             "server-start" => alone(Command::ServerStart),
             "server-stop" => alone(Command::ServerStop),
+            "server-stop-and-wait" => alone(Command::ServerStopAndWait),
             "server-restart" => alone(Command::ServerRestart),
             "server-restart-if-empty" => alone(Command::ServerRestartIfEmpty),
             "server-command" => required("command").map(Command::ServerCommand),
@@ -144,9 +150,13 @@ pub async fn send(path: &Path, command: &str) -> Result<String> {
         let _ = stream.shutdown().await;
         let _ = stream.read_to_end(&mut reply).await;
     };
-    timeout(REPLY_TIMEOUT, exchange)
-        .await
-        .context("the daemon did not answer in time")?;
+    if Command::parse(command) == Ok(Command::ServerStopAndWait) {
+        exchange.await;
+    } else {
+        timeout(REPLY_TIMEOUT, exchange)
+            .await
+            .context("the daemon did not answer in time")?;
+    }
     ensure!(
         !reply.is_empty(),
         "the daemon closed the connection without answering"
@@ -241,7 +251,7 @@ mod tests {
 
     #[test]
     fn every_listed_command_parses() {
-        assert_eq!(COMMANDS.len(), 10);
+        assert_eq!(COMMANDS.len(), 11);
         for (signature, _) in COMMANDS {
             Command::parse(signature).unwrap();
         }
@@ -309,6 +319,9 @@ mod tests {
             if text == "hang" {
                 std::future::pending::<()>().await;
             }
+            if text == "server-stop-and-wait" {
+                sleep(Duration::from_secs(600)).await;
+            }
             anyhow::ensure!(text != "fail", "it failed");
             Ok(text)
         };
@@ -366,6 +379,16 @@ mod tests {
             let error = send(path, "hang").await.unwrap_err().to_string();
             assert!(error.contains("did not answer"), "{error}");
             assert!(started.elapsed().as_secs() > 10);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn client_waits_for_a_stop_however_long_it_takes() {
+        with_server(async |path| {
+            tokio::time::pause();
+            let reply = send(path, "server-stop-and-wait").await.unwrap();
+            assert_eq!(reply, "server-stop-and-wait");
         })
         .await;
     }

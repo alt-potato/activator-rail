@@ -4,6 +4,7 @@ use std::fs::{self, Permissions};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -467,6 +468,72 @@ async fn restart_waits_for_a_slow_exit() {
             ("Server is online", SILENT),
         ])
         .await;
+}
+
+#[tokio::test]
+async fn stop_and_wait_answers_once_the_process_has_exited() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    let mut server = world.started().await;
+
+    let mut waiting = pin!(world.msg("server-stop-and-wait"));
+    let early = timeout(Duration::from_millis(300), &mut waiting).await;
+    assert!(early.is_err(), "{early:?}");
+    assert_eq!(server.receive().await, json!({"type": "stop"}));
+    // Saved, but the process is not done.
+    drop(server);
+    let early = timeout(Duration::from_millis(200), &mut waiting).await;
+    assert!(early.is_err(), "{early:?}");
+
+    world.server_exits();
+    let reply = timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    assert_eq!(reply, "server is stopped");
+    assert_eq!(world.server_log(), ["started", "exited"]);
+    world
+        .posts_become(&[("Server is stopping", SILENT), ("Server stopped", SILENT)])
+        .await;
+}
+
+#[tokio::test]
+async fn stop_and_wait_accepts_a_server_that_is_stopped_or_stopping() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    assert_eq!(world.ok("server-stop-and-wait").await, "server is stopped");
+
+    let server = world.started().await;
+    world.ok("server-stop").await;
+    drop(server);
+    world.server_exits();
+    assert_eq!(world.ok("server-stop-and-wait").await, "server is stopped");
+}
+
+#[tokio::test]
+async fn stop_and_wait_outlasts_a_restart() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    let server = world.started().await;
+    world.ok("server-restart").await;
+
+    let mut waiting = pin!(world.msg("server-stop-and-wait"));
+    let early = timeout(Duration::from_millis(200), &mut waiting).await;
+    assert!(early.is_err(), "{early:?}");
+    drop(server);
+    world.server_exits();
+
+    let reply = timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    assert_eq!(reply, "server is stopped");
+    assert_eq!(world.status("server:").await, "stopped");
+    let session = Session::new(&world.tmux.label, SERVER_SESSION);
+    assert!(!session.exists().await.unwrap());
+}
+
+#[tokio::test]
+async fn stop_and_wait_fails_if_an_unknown_server_is_connected() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    let _server = world.connect_mod_with(true, false).await;
+    let error = world.error("server-stop-and-wait").await;
+    assert!(error.contains("server-command stop"), "{error}");
 }
 
 #[tokio::test]

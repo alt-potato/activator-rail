@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use super::service::{Presence, Service, SpawnError};
-use super::supervisor::Request;
+use super::supervisor::{Request, UNKNOWN_SERVER};
 use crate::bridge::{Bridge, BridgeStatus};
 use crate::config::BlueMapConfig;
 use crate::control::Command;
@@ -15,6 +15,7 @@ use crate::lifecycle::{Conflict, Input, State};
 use crate::notice::Notice;
 use crate::protocol::{PROTOCOL_VERSION, ToMod};
 
+const DAEMON_STOPPING: &str = "the daemon is stopping";
 const NO_ANSWER: &str = "no answer";
 const WITHOUT_CONSOLE: &str = ", but its console is gone";
 
@@ -40,6 +41,7 @@ impl Commands<'_> {
             Command::Status => Ok(self.status().await),
             Command::ServerStart => self.request(Input::Start, None).await,
             Command::ServerStop => self.request(Input::Stop, None).await,
+            Command::ServerStopAndWait => self.stop_and_wait().await,
             Command::ServerRestart => self.request(Input::Restart, None).await,
             Command::ServerRestartIfEmpty => self.restart_if_empty().await,
             Command::ServerCommand(command) => {
@@ -63,7 +65,6 @@ impl Commands<'_> {
         input: Input,
         unless_changed: Option<watch::Receiver<State>>,
     ) -> Result<String> {
-        const STOPPING: &str = "the daemon is stopping";
         let (answer, answered) = oneshot::channel();
         let request = Request {
             input,
@@ -73,14 +74,36 @@ impl Commands<'_> {
         self.requests
             .send(request)
             .await
-            .map_err(|_| anyhow!(STOPPING))?;
-        answered.await.context(STOPPING)??;
+            .map_err(|_| anyhow!(DAEMON_STOPPING))?;
+        answered.await.context(DAEMON_STOPPING)??;
         Ok(match input {
             Input::Start => "server is starting",
             Input::Restart => "server is restarting",
             _ => "server is stopping",
         }
         .into())
+    }
+
+    /// A restart that is under way runs its course first, up to the new process.
+    async fn stop_and_wait(&self) -> Result<String> {
+        let mut state = self.state.clone();
+        loop {
+            let current = *state.borrow_and_update();
+            match current {
+                State::Stopped if self.bridge.status() == BridgeStatus::Connected => {
+                    bail!(UNKNOWN_SERVER)
+                }
+                State::Stopped => return Ok("server is stopped".into()),
+                State::Starting | State::Running => {
+                    let stopping = self.request(Input::Stop, Some(state.clone())).await;
+                    if !state.has_changed().context(DAEMON_STOPPING)? {
+                        stopping?;
+                    }
+                }
+                State::Stopping { .. } => {}
+            }
+            state.changed().await.context(DAEMON_STOPPING)?;
+        }
     }
 
     async fn restart_if_empty(&self) -> Result<String> {

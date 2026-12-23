@@ -22,6 +22,10 @@ const QUIET_PERIOD: Duration = Duration::from_millis(50);
 // How long a step that is under way may delay the shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
+/// Why nothing can be done while a server that the daemon does not know is connected.
+pub const UNKNOWN_SERVER: &str = "a server without a console is still running, \
+     stop it with: activator-rail msg server-command stop";
+
 enum Step {
     Event(FromMod),
     Request(Request),
@@ -269,10 +273,7 @@ impl<'a> Supervisor<'a> {
     async fn spawn(&mut self) -> Result<(), SpawnError> {
         // A daemon that starts after a server lost its session does not know the process.
         if self.bridge.status() == BridgeStatus::Connected {
-            return Err(SpawnError::Failed(anyhow!(
-                "a server without a console is still running, \
-                 stop it with: activator-rail msg server-command stop"
-            )));
+            return Err(SpawnError::Failed(anyhow!(UNKNOWN_SERVER)));
         }
         self.server
             .spawn(&self.config.directory, &self.config.command, &self.env)
