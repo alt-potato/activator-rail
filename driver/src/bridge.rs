@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, Permissions};
-use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ use crate::protocol::{FromMod, PROTOCOL_VERSION, ToMod};
 const LINE_LIMIT: usize = 1 << 20;
 const OUTGOING_CAPACITY: usize = 64;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+// How long to go on reading once nothing more can be written.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const NOT_CONNECTED: &str = "the bridge mod is not connected";
 
@@ -39,9 +42,14 @@ pub enum BridgeStatus {
 /// Listens for the bridge mod, one connection at a time.
 pub struct Bridge {
     path: PathBuf,
+    // Tells this bridge's socket file from a later one at the same path.
+    socket: FileId,
     shared: Arc<Shared>,
     accepting: JoinHandle<()>,
 }
+
+/// Device and inode.
+type FileId = (u64, u64);
 
 struct Shared {
     state: Mutex<State>,
@@ -68,7 +76,7 @@ struct Connection {
 impl Bridge {
     /// Forwards every message but replies to `events`, starting with each hello.
     pub fn listen(path: &Path, events: mpsc::Sender<FromMod>) -> Result<Bridge> {
-        let listener =
+        let (listener, socket) =
             bind(path).with_context(|| format!("cannot listen on {}", path.display()))?;
         let (backlog, queued) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
@@ -78,6 +86,7 @@ impl Bridge {
         tokio::spawn(forward(queued, events));
         Ok(Bridge {
             path: path.into(),
+            socket,
             accepting: tokio::spawn(accept(listener, shared.clone())),
             shared,
         })
@@ -138,10 +147,13 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.accepting.abort();
-        if let Err(error) = fs::remove_file(&self.path) {
+        // While this bridge still listens, no other socket can have its inode.
+        if file_id(&self.path).is_ok_and(|found| found == self.socket)
+            && let Err(error) = fs::remove_file(&self.path)
+        {
             warn!("cannot remove {}: {error}", self.path.display());
         }
+        self.accepting.abort();
     }
 }
 
@@ -163,7 +175,21 @@ impl Shared {
     }
 }
 
-fn bind(path: &Path) -> Result<UnixListener> {
+impl State {
+    /// The connection with `serial`, unless it has been replaced or closed.
+    fn current(&mut self, serial: u64) -> Option<&mut Connection> {
+        self.connection
+            .as_mut()
+            .filter(|connection| connection.serial == serial)
+    }
+}
+
+fn file_id(path: &Path) -> io::Result<FileId> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn bind(path: &Path) -> Result<(UnixListener, FileId)> {
     let parent = path.parent().context("the path has no directory")?;
     DirBuilder::new()
         .recursive(true)
@@ -202,12 +228,14 @@ fn bind(path: &Path) -> Result<UnixListener> {
         .with_context(|| format!("cannot create {}", staging.display()))?;
     let bound = StdUnixListener::bind(&staged).and_then(|listener| {
         fs::set_permissions(&staged, Permissions::from_mode(0o600))?;
+        let socket = file_id(&staged)?;
         fs::rename(&staged, path)?;
         listener.set_nonblocking(true)?;
-        Ok(listener)
+        Ok((listener, socket))
     });
     clear_staging();
-    Ok(UnixListener::from_std(bound?)?)
+    let (listener, socket) = bound?;
+    Ok((UnixListener::from_std(listener)?, socket))
 }
 
 async fn forward(mut queued: mpsc::UnboundedReceiver<FromMod>, events: mpsc::Sender<FromMod>) {
@@ -263,18 +291,22 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>) {
 
     let mut writer = JoinSet::new();
     writer.spawn(write_messages(write, queued));
+    let mut closed = closed;
+    let mut reading = pin!(read_messages(&mut reader, serial, &shared));
     tokio::select! {
-        _ = closed => {}
-        () = read_messages(&mut reader, serial, &shared) => {}
-        _ = writer.join_next() => {}
+        _ = &mut closed => {}
+        () = &mut reading => {}
+        _ = writer.join_next() => {
+            // What the mod sent before writing failed may still be unread.
+            tokio::select! {
+                _ = closed => {}
+                _ = timeout(DRAIN_TIMEOUT, reading) => {}
+            }
+        }
     }
 
     let mut state = shared.state();
-    if state
-        .connection
-        .as_ref()
-        .is_some_and(|c| c.serial == serial)
-    {
+    if state.current(serial).is_some() {
         state.connection = None;
         info!("the bridge mod disconnected");
     }
@@ -320,9 +352,7 @@ async fn read_messages(reader: &mut BufReader<OwnedReadHalf>, serial: u64, share
             Some(FromMod::Reply { id, lines, error }) => {
                 let answer = shared
                     .state()
-                    .connection
-                    .as_mut()
-                    .filter(|connection| connection.serial == serial)
+                    .current(serial)
                     .and_then(|connection| connection.pending.remove(&id));
                 match answer {
                     // The requester may have given up, which is fine.
@@ -336,7 +366,11 @@ async fn read_messages(reader: &mut BufReader<OwnedReadHalf>, serial: u64, share
                 }
             }
             Some(message) => {
-                let _ = shared.events.send(message);
+                // Sent under the lock, so nothing follows a newer connection's hello.
+                let mut state = shared.state();
+                if state.current(serial).is_some() {
+                    let _ = shared.events.send(message);
+                }
             }
             None => {}
         }
@@ -418,6 +452,8 @@ async fn write_messages(mut write: OwnedWriteHalf, mut queued: mpsc::Receiver<To
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
+    use std::net::Shutdown;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener as StdUnixListener;
     use std::time::Duration;
@@ -777,5 +813,74 @@ mod tests {
         fs::write(&file, "keep").unwrap();
         assert!(Bridge::listen(&file, sender).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn received_events_survive_a_failed_write() {
+        let mut setup = Setup::new();
+        for _ in 0..50 {
+            let mut client = setup.connected().await;
+            client.send(r#"{"type":"stop_requested"}"#).await;
+            drop(client);
+            // Fails in the writer before or after the event has been read.
+            let _ = setup.bridge.send(ToMod::Stop);
+            assert_eq!(setup.event().await, FromMod::StopRequested);
+            setup.status_becomes(BridgeStatus::Disconnected).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_that_only_fails_to_be_written_to_is_closed_after_a_while() {
+        let mut setup = Setup::new();
+        let mut client = StdUnixStream::connect(setup.path()).unwrap();
+        writeln!(client, "{HELLO}").unwrap();
+        assert!(matches!(setup.event().await, FromMod::Hello { .. }));
+        client.shutdown(Shutdown::Read).unwrap();
+
+        setup.bridge.send(ToMod::Stop).unwrap();
+        while setup.bridge.send(ToMod::Stop).is_ok() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        writeln!(client, "{JOIN_STEVE}").unwrap();
+        assert_eq!(setup.event().await, join("Steve"));
+
+        tokio::time::pause();
+        let start = Instant::now();
+        while setup.bridge.status() == BridgeStatus::Connected {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert!(start.elapsed() > Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn no_event_of_a_replaced_connection_follows_the_new_hello() {
+        let mut setup = Setup::new();
+        let mut old = setup.connected().await;
+        for _ in 0..100 {
+            let mut new = setup.client().await;
+            sleep(Duration::from_millis(2)).await;
+            new.send(HELLO).await;
+            old.send(r#"{"type":"join","name":"old"}"#).await;
+            while !matches!(setup.event().await, FromMod::Hello { .. }) {}
+            new.send(JOIN_STEVE).await;
+            assert_eq!(setup.event().await, join("Steve"));
+            old = new;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_leaves_a_newer_socket_in_place() {
+        let setup = Setup::new();
+        fs::remove_file(setup.path()).unwrap();
+        let (sender, _events) = mpsc::channel(1);
+        let newer = Bridge::listen(&setup.path(), sender).unwrap();
+
+        drop(setup.bridge);
+        UnixStream::connect(setup.dir.path().join("bridge.sock"))
+            .await
+            .unwrap();
+        drop(newer);
+        assert!(!setup.dir.path().join("bridge.sock").exists());
     }
 }
