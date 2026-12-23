@@ -71,13 +71,13 @@ One Rust binary with three modes:
 - `activator-rail msg <command>` sends one command to the daemon.
 - `activator-rail attach` opens the server's tmux session.
 
-It runs as a systemd user service with lingering enabled. The unit uses `KillMode=process`, so stopping the driver leaves the tmux sessions alive.
+It runs as a systemd user service with lingering enabled. The unit uses `KillMode=process`, so stopping the driver leaves the tmux sessions alive, and `OOMPolicy=continue`, so the driver outlives a server that runs out of memory and can report it.
 
 ### Sessions
 
 Minecraft and BlueMap each run in a named session on a dedicated tmux server (`tmux -L activator-rail`). On startup the driver adopts any session that already exists.
 
-A process can outlive its session, for example when tmux is killed while Java is saving. The driver watches the process itself, so such a server still counts as running, and no second one is started beside it. A driver that starts later cannot know of that process, so it refuses to start a server while a bridge mod is connected.
+A process can outlive its session, for example when tmux is killed while Java is saving. The driver watches the process itself, so such a server still counts as running, and no second one is started beside it. A driver that starts later cannot know of that process, so it refuses to start a server while a bridge mod is connected, which lasts until the save is finished.
 
 ### Server lifecycle
 
@@ -101,7 +101,7 @@ If players are online, the restart is skipped until the next day and a short in-
 
 The mod is server-side only, and clients do not need it. It reads the socket path from the `ACTIVATOR_RAIL_BRIDGE` environment variable, which the driver sets at launch. Without that variable it does nothing.
 
-The driver listens and the mod connects, retrying until it succeeds, so either side can restart. Socket work happens off the server thread. Game actions run on the server thread. Events that occur while disconnected are dropped.
+The driver listens and the mod connects, retrying until it succeeds, so either side can restart. Once the server has stopped and saved, the mod sends what is queued and disconnects for good. If the process then does not exit by itself, a stop still ends with the SIGTERM described above. Socket work happens off the server thread. Game actions run on the server thread. Events that occur while disconnected are dropped.
 
 ### Protocol
 

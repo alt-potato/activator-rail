@@ -19,7 +19,7 @@ The driver never kills a server, and does not restart one that crashed.
 - To build the mod: a JDK from 17 to 20.
 - A Forge 1.20.1 server, 47.1.0 or newer.
 - For the map: the BlueMap command-line version and the Java version it asks for (25 for BlueMap 5.31), nginx, PHP 7.4 or newer with PHP-FPM, and MariaDB, MySQL or PostgreSQL.
-  PHP also needs its PDO driver, `pdo_mysql` or `pdo_pgsql`: package `php-mysql` or `php-pgsql` on Debian and Ubuntu, `php-mysqlnd` or `php-pgsql` on Oracle Linux and similar; on Arch, `pdo_mysql` is enabled in `php.ini`.
+  PHP also needs its PDO driver, `pdo_mysql` or `pdo_pgsql`: package `php-mysql` or `php-pgsql` on Debian and Ubuntu, `php-mysqlnd` or `php-pgsql` on Oracle Linux and similar; on Arch, `pdo_mysql` comes with `php` and `pdo_pgsql` with `php-pgsql`, and both are enabled in `php.ini`.
 
 ## Build
 
@@ -177,7 +177,7 @@ Use `server-start` and `bluemap-start`.
 
 **Stop the server, and wait for `status` to show `stopped`, before shutting down or rebooting the host.**
 The driver does not stop it for you, and the system may kill it in the middle of a save.
-`bridge: connected` means a server is still up, even beside `server: stopped`; stop it with `server-command stop`.
+`bridge: connected` means a server is still up or saving, even beside `server: stopped`; stop it with `server-command stop`.
 
 ## Console
 
@@ -234,8 +234,12 @@ Attach and see whether it is still loading. If it has finished, check that the m
 **`bridge: refused, the mod speaks protocol ...`.**
 The driver and the mod are from different versions. Build and install both.
 
+**`server: running` beside `bridge: not connected`.**
+The server may have crashed without its process exiting. Attach to check; `server-stop` ends the process.
+
 **A stop takes too long.**
 The driver warns in Discord and keeps waiting. Attach and look at the console.
+If the mod ignored the stop and the server is still running, press `Ctrl-c` there: the server saves and exits, as with `stop`.
 If the server is truly hung, ending the process is up to you.
 
 **`server: running, but its console is gone`.**
