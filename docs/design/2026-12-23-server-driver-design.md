@@ -107,13 +107,13 @@ Newline-delimited JSON over a Unix socket.
 
 | Direction | Message | Contents |
 |---|---|---|
-| mod to driver | `hello` | protocol version, whether the server is ready |
+| mod to driver | `hello` | protocol version, whether the server is ready, whether it is stopping |
 | mod to driver | `ready` | none |
 | mod to driver | `chat` | player name, UUID, text |
 | mod to driver | `join`, `leave` | player name |
 | mod to driver | `death`, `advancement` | rendered text |
 | mod to driver | `stop_requested` | none |
-| mod to driver | `reply` | request id, result or error |
+| mod to driver | `reply` | request id, lines or error |
 | driver to mod | `broadcast` | author (optional), text |
 | driver to mod | `players` | request id |
 | driver to mod | `command` | request id, command line |
