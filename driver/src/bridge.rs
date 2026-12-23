@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -315,41 +314,9 @@ async fn read_line(reader: &mut BufReader<OwnedReadHalf>) -> Option<Vec<u8>> {
 }
 
 fn parse(line: &[u8]) -> Option<FromMod> {
-    let value: Value = match serde_json::from_slice(line) {
-        Ok(value) => value,
-        Err(error) => {
-            warn!("ignoring a bridge message that is not JSON: {error}");
-            return None;
-        }
-    };
-    match FromMod::deserialize(&value) {
-        Ok(message) => {
-            log_unknown_fields(&value, &message);
-            Some(message)
-        }
-        Err(error) if error.to_string().starts_with("unknown variant") => {
-            debug!("ignoring an unknown bridge message: {error}");
-            None
-        }
-        Err(error) => {
-            warn!("ignoring an invalid bridge message: {error}");
-            None
-        }
-    }
-}
-
-// serde cannot report the fields it skips in a tagged enum.
-fn log_unknown_fields(value: &Value, message: &FromMod) {
-    let (Some(received), Ok(Value::Object(known))) =
-        (value.as_object(), serde_json::to_value(message))
-    else {
-        return;
-    };
-    for (field, value) in received {
-        if !known.contains_key(field) && !value.is_null() {
-            debug!("ignoring unknown field {field:?} in a bridge message");
-        }
-    }
+    serde_json::from_slice(line)
+        .inspect_err(|error| warn!("ignoring a bridge message: {error}"))
+        .ok()
 }
 
 async fn write_messages(mut write: OwnedWriteHalf, mut queued: mpsc::Receiver<ToMod>) {

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromMod {
     Hello {
@@ -34,9 +34,7 @@ pub enum FromMod {
     /// Answers a request, with `lines` on success and `error` on failure.
     Reply {
         id: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
         lines: Option<Vec<String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
 }
@@ -157,7 +155,6 @@ mod tests {
     #[test]
     fn messages_match_the_documented_json() {
         for (message, json) in from_mod_messages() {
-            assert_eq!(serde_json::to_string(&message).unwrap(), json);
             assert_eq!(serde_json::from_str::<FromMod>(json).unwrap(), message);
         }
         for (message, json) in to_mod_messages() {
