@@ -188,7 +188,7 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::discord) mod tests {
     use std::cell::RefCell;
     use std::io;
     use std::time::Instant;
@@ -278,14 +278,14 @@ mod tests {
 
     // Each test runs on one thread, so its log is separate from the others'.
     // The subscriber is global and records everything, dependencies included.
-    fn capture_log() {
+    pub(in crate::discord) fn capture_log() {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_writer(|| ThreadLog)
             .try_init();
     }
 
-    fn log() -> String {
+    pub(in crate::discord) fn log() -> String {
         LOG.with_borrow(|log| String::from_utf8_lossy(log).into_owned())
     }
 
