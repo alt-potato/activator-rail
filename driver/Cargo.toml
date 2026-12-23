@@ -8,8 +8,8 @@ publish = false
 anyhow = "1.0.105"
 clap = { version = "4.6", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-nix = { version = "0.31", default-features = false, features = ["signal"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rustix = { version = "1.1", default-features = false, features = ["event", "process", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
@@ -23,7 +23,7 @@ twilight-model = "0.18"
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-nix = { version = "0.31", default-features = false, features = ["term"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "term"] }
 tempfile = "3.27"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
 tokio-websockets = { version = "0.13", default-features = false, features = ["server"] }

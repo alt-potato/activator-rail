@@ -1,6 +1,7 @@
 //! The long-running service that connects the server, BlueMap and Discord.
 
 mod commands;
+mod service;
 mod supervisor;
 
 use std::fs::{File, TryLockError};
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
@@ -23,6 +24,7 @@ use crate::protocol::{FromMod, ToMod};
 use crate::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
 use crate::socket::{self, SocketFile};
 use commands::Commands;
+use service::{Presence, Service};
 use supervisor::Supervisor;
 
 const CHANNEL_CAPACITY: usize = 64;
@@ -65,9 +67,9 @@ pub struct Daemon {
     outbound: Outbound,
     server: ServerConfig,
     server_env: Vec<(String, String)>,
-    server_session: Session,
+    server_service: Service,
     bluemap: BlueMapConfig,
-    bluemap_session: Session,
+    bluemap_service: Service,
     timing: Timing,
     _lock: File,
 }
@@ -137,18 +139,24 @@ impl Daemon {
             outbound: Outbound::start(webhook_url, config.discord.avatar_url),
             server: config.server,
             server_env: vec![("ACTIVATOR_RAIL_BRIDGE".into(), bridge_variable.into())],
-            server_session: Session::new(tmux_label, SERVER_SESSION),
+            server_service: Service::new(Session::new(tmux_label, SERVER_SESSION)),
             bluemap: config.bluemap,
-            bluemap_session: Session::new(tmux_label, BLUEMAP_SESSION),
+            bluemap_service: Service::new(Session::new(tmux_label, BLUEMAP_SESSION)),
             timing,
             _lock: lock,
         })
     }
 
-    pub async fn serve(self, inbound: DiscordInbound, shutdown: impl Future<Output = ()>) {
+    pub async fn serve(mut self, inbound: DiscordInbound, shutdown: impl Future<Output = ()>) {
         let mut shutdown = pin!(shutdown);
+        let retry_delay = self.timing.exit_poll;
+        let adopting = async {
+            let server = adopt(&mut self.server_service, "the server", retry_delay).await;
+            adopt(&mut self.bluemap_service, "BlueMap", retry_delay).await;
+            server
+        };
         let adopted = tokio::select! {
-            exists = exists_for_certain(&self.server_session, self.timing.exit_poll) => exists,
+            adopted = adopting => adopted,
             () = &mut shutdown => return,
         };
         info!(
@@ -161,7 +169,7 @@ impl Daemon {
             adopted,
             self.server,
             self.server_env,
-            self.server_session,
+            self.server_service,
             &self.bridge,
             &self.outbound,
             self.timing,
@@ -170,10 +178,11 @@ impl Daemon {
             bridge: &self.bridge,
             outbound: &self.outbound,
             state: supervisor.state(),
+            console_lost: supervisor.console_lost(),
             requests,
             discord_connected: inbound.connected,
             bluemap: &self.bluemap,
-            bluemap_session: &self.bluemap_session,
+            bluemap_service: Mutex::new(self.bluemap_service),
             query_limit: self.timing.query_limit,
             web: Client::builder().build(),
         };
@@ -204,12 +213,13 @@ fn lock(paths: &Paths) -> Result<File> {
     }
 }
 
-/// Asks until there is an answer, as guessing wrong could start a second server.
-async fn exists_for_certain(session: &Session, retry_delay: Duration) -> bool {
+/// Takes over `service` if it is running. Asks until there is an answer, as
+/// guessing wrong could start a second one.
+async fn adopt(service: &mut Service, name: &str, retry_delay: Duration) -> bool {
     loop {
-        match session.exists().await {
-            Ok(exists) => return exists,
-            Err(error) => warn!("cannot tell whether the server is running: {error:#}"),
+        match service.presence().await {
+            Ok(presence) => return presence != Presence::Absent,
+            Err(error) => warn!("cannot tell whether {name} is running: {error:#}"),
         }
         sleep(retry_delay).await;
     }

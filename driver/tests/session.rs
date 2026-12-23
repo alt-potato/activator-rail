@@ -41,6 +41,13 @@ async fn wait_until_gone(session: &Session) {
     }
 }
 
+async fn terminate(session: &Session) -> anyhow::Result<()> {
+    match session.process().await? {
+        Some(process) => process.terminate(),
+        None => Ok(()),
+    }
+}
+
 const RUN_UNTIL_RELEASED: &str = "while [ ! -e release ]; do sleep 0.05; done";
 
 #[tokio::test]
@@ -64,7 +71,7 @@ async fn polling_while_the_tmux_server_shuts_down_is_not_an_error() {
     for _ in 0..50 {
         tmux.spawn_script(&session, "exit").await;
         wait_until_gone(&session).await;
-        session.terminate().await.unwrap();
+        terminate(&session).await.unwrap();
     }
 }
 
@@ -76,7 +83,7 @@ async fn session_names_match_exactly() {
 
     let session = tmux.session("minecraft");
     assert!(!session.exists().await.unwrap());
-    session.terminate().await.unwrap();
+    terminate(&session).await.unwrap();
     assert!(other.exists().await.unwrap());
 }
 
@@ -85,7 +92,7 @@ async fn tmux_failure_is_not_reported_as_a_missing_session() {
     // The socket path exceeds what the system allows, so tmux cannot run.
     let session = Session::new(&"x".repeat(200), "minecraft");
     assert!(session.exists().await.is_err());
-    assert!(session.terminate().await.is_err());
+    assert!(terminate(&session).await.is_err());
 }
 
 #[tokio::test]
@@ -157,7 +164,7 @@ async fn terminate_sends_sigterm() {
     tmux.spawn_script(&session, script).await;
     wait_for_file(&tmux.path("ready")).await;
 
-    session.terminate().await.unwrap();
+    terminate(&session).await.unwrap();
 
     wait_until_gone(&session).await;
     assert_eq!(wait_for_file(&tmux.path("signal")).await, "TERM\n");
@@ -173,7 +180,7 @@ async fn terminate_signals_the_spawned_process_whichever_window_is_active() {
     wait_for_file(&tmux.path("ready")).await;
     tmux.run(&["new-window", "-t", "=minecraft:", "sleep 30"]);
 
-    session.terminate().await.unwrap();
+    terminate(&session).await.unwrap();
 
     assert_eq!(wait_for_file(&tmux.path("signal")).await, "TERM\n");
 }
@@ -247,11 +254,11 @@ async fn attached_client_cannot_open_a_window() {
 async fn terminating_a_finished_session_is_not_an_error() {
     let tmux = Tmux::new();
     let session = tmux.session("minecraft");
-    session.terminate().await.unwrap();
+    terminate(&session).await.unwrap();
 
     tmux.spawn_script(&session, "exit").await;
     wait_until_gone(&session).await;
-    session.terminate().await.unwrap();
+    terminate(&session).await.unwrap();
 }
 
 #[test]

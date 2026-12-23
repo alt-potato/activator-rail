@@ -1,19 +1,19 @@
 use std::pin::pin;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use tracing::{error, info, warn};
 
 use super::Timing;
+use super::service::{Presence, Service};
 use crate::bridge::{Bridge, BridgeStatus};
 use crate::config::ServerConfig;
 use crate::discord::Outbound;
 use crate::lifecycle::{Action, Input, Lifecycle, State};
 use crate::notice::Notice;
 use crate::protocol::{FromMod, ToMod};
-use crate::session::Session;
 
 // How long the bridge may take to disconnect once the server process is gone.
 const LAST_EVENTS_LIMIT: Duration = Duration::from_secs(1);
@@ -42,10 +42,11 @@ struct Stop {
 pub struct Supervisor<'a> {
     lifecycle: Lifecycle,
     state: watch::Sender<State>,
+    console_lost: watch::Sender<bool>,
     stop: Option<Stop>,
     config: ServerConfig,
     env: Vec<(String, String)>,
-    session: Session,
+    server: Service,
     bridge: &'a Bridge,
     outbound: &'a Outbound,
     timing: Timing,
@@ -56,7 +57,7 @@ impl<'a> Supervisor<'a> {
         adopted: bool,
         config: ServerConfig,
         env: Vec<(String, String)>,
-        session: Session,
+        server: Service,
         bridge: &'a Bridge,
         outbound: &'a Outbound,
         timing: Timing,
@@ -64,11 +65,12 @@ impl<'a> Supervisor<'a> {
         let lifecycle = Lifecycle::new(adopted);
         Supervisor {
             state: watch::Sender::new(lifecycle.state()),
+            console_lost: watch::Sender::new(false),
             lifecycle,
             stop: None,
             config,
             env,
-            session,
+            server,
             bridge,
             outbound,
             timing,
@@ -77,6 +79,11 @@ impl<'a> Supervisor<'a> {
 
     pub fn state(&self) -> watch::Receiver<State> {
         self.state.subscribe()
+    }
+
+    /// Whether the server process has outlived its tmux session.
+    pub fn console_lost(&self) -> watch::Receiver<bool> {
+        self.console_lost.subscribe()
     }
 
     /// Runs until `shutdown`, which never interrupts a step halfway.
@@ -142,9 +149,17 @@ impl<'a> Supervisor<'a> {
     /// Notices what happens without an event: an exit, or a stop that makes no progress.
     async fn check(&mut self, events: &mut mpsc::Receiver<FromMod>) {
         if self.lifecycle.state() != State::Stopped {
-            match self.session.exists().await {
-                Ok(true) => {}
-                Ok(false) => self.finish(events).await,
+            match self.server.presence().await {
+                Ok(Presence::Running) => {}
+                Ok(Presence::WithoutConsole) => {
+                    if !self.console_lost.send_replace(true) {
+                        warn!(
+                            "the server's tmux session is gone but its process is still running, \
+                             so there is no console until the server is restarted"
+                        );
+                    }
+                }
+                Ok(Presence::Absent) => self.finish(events).await,
                 Err(error) => warn!("cannot tell whether the server is running: {error:#}"),
             }
         }
@@ -183,6 +198,7 @@ impl<'a> Supervisor<'a> {
                 Err(_) => {}
             }
         }
+        self.console_lost.send_replace(false);
         if let Err(error) = self.apply(Input::Exited).await {
             error!("cannot start the server again: {error:#}");
             self.outbound.post(Notice::StoppedUnexpectedly);
@@ -198,10 +214,7 @@ impl<'a> Supervisor<'a> {
                 Action::Post(notice) => self.outbound.post(notice),
                 Action::RequestStop => self.request_stop().await,
                 Action::Spawn => {
-                    let spawned =
-                        self.session
-                            .spawn(&self.config.directory, &self.config.command, &self.env);
-                    if let Err(error) = spawned.await {
+                    if let Err(error) = self.spawn().await {
                         // Nothing ran, so there is no exit to post; the caller reports the error.
                         self.lifecycle.apply(Input::Exited)?;
                         self.publish();
@@ -211,6 +224,18 @@ impl<'a> Supervisor<'a> {
             }
         }
         Ok(())
+    }
+
+    async fn spawn(&mut self) -> Result<()> {
+        // A daemon that starts after a server lost its session does not know the process.
+        ensure!(
+            self.bridge.status() != BridgeStatus::Connected,
+            "a server without a console is still running, \
+             stop it with: activator-rail msg server-command stop"
+        );
+        self.server
+            .spawn(&self.config.directory, &self.config.command, &self.env)
+            .await
     }
 
     fn publish(&mut self) {
@@ -250,7 +275,7 @@ impl<'a> Supervisor<'a> {
         let Some(stop) = self.stop.as_mut().filter(|stop| !stop.terminated) else {
             return;
         };
-        match self.session.terminate().await {
+        match self.server.terminate().await {
             Ok(()) => {
                 info!("sent SIGTERM to the server");
                 stop.terminated = true;

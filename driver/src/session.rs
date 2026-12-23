@@ -3,13 +3,14 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
-use nix::errno::Errno;
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+
+use crate::process::Process;
 
 pub const TMUX_LABEL: &str = "activator-rail";
 pub const SERVER_SESSION: &str = "minecraft";
 pub const BLUEMAP_SESSION: &str = "bluemap";
+
+const PANE_PID: &str = "#{pane_pid}";
 
 // An attached user must not be able to hide or destroy a session's process, so only
 // detaching and scrolling are bound. Mouse menus can do both, hence no mouse.
@@ -47,7 +48,7 @@ impl Session {
         dir: &Path,
         command: &[String],
         env: &[(String, String)],
-    ) -> Result<()> {
+    ) -> Result<Process> {
         ensure!(!command.is_empty(), "command is empty");
         // tmux would silently start in another directory.
         ensure!(dir.is_dir(), "{} is not a directory", dir.display());
@@ -57,9 +58,12 @@ impl Session {
         // tmux expands `#` formats in the start directory.
         let dir = dir.replace('#', "##");
 
-        let mut arguments: Vec<String> = ["new-session", "-d", "-s", &self.name, "-c", &dir, "env"]
-            .map(String::from)
-            .into();
+        #[rustfmt::skip]
+        let mut arguments: Vec<String> = [
+            "new-session", "-d", "-P", "-F", PANE_PID, "-s", &self.name, "-c", &dir, "env",
+        ]
+        .map(String::from)
+        .into();
         arguments.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
         arguments.extend_from_slice(command);
 
@@ -77,27 +81,28 @@ impl Session {
             self.name,
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        Ok(())
+        self.open_process(&String::from_utf8_lossy(&output.stdout))
     }
 
-    /// Sends SIGTERM to the session's process, if it is still there.
-    pub async fn terminate(&self) -> Result<()> {
+    /// The session's process, or `None` if there is no session.
+    pub async fn process(&self) -> Result<Option<Process>> {
         let target = format!("{}:", self.exact_name());
         // `-s` lists every window, so one opened while attached is not mistaken for ours.
-        let arguments = ["list-panes", "-s", "-t", &target, "-F", "#{pane_pid}"];
-        let Some(panes) = self.query(&arguments).await? else {
-            return Ok(());
-        };
-        let pid: i32 = panes
+        let arguments = ["list-panes", "-s", "-t", &target, "-F", PANE_PID];
+        match self.query(&arguments).await? {
+            Some(panes) => self.open_process(&panes).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// `panes` is what tmux printed for `PANE_PID`.
+    fn open_process(&self, panes: &str) -> Result<Process> {
+        let pid = panes
             .lines()
             .next()
             .and_then(|line| line.parse().ok())
-            .filter(|&pid| pid > 0)
             .with_context(|| format!("tmux reported no process for session {}", self.name))?;
-        match kill(Pid::from_raw(pid), Signal::SIGTERM) {
-            Ok(()) | Err(Errno::ESRCH) => Ok(()),
-            Err(error) => Err(error).with_context(|| format!("cannot signal process {pid}")),
-        }
+        Process::open(pid)
     }
 
     pub fn attach_command(&self) -> Command {

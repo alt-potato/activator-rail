@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod discord;
 pub mod lifecycle;
 pub mod notice;
+pub mod process;
 pub mod protocol;
 pub mod session;
 pub mod socket;

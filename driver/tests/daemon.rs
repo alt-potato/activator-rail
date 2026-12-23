@@ -28,17 +28,20 @@ const SILENT: bool = false;
 const NOTIFYING: bool = true;
 
 // Logs what happens to it and runs until told to exit, or until SIGTERM if
-// it is not stubborn.
+// it is not stubborn. Once its directory is deleted, it ends in any case.
 const SERVER_SCRIPT: &str = r#"
 printf %s "$ACTIVATOR_RAIL_BRIDGE" > tmp && mv tmp bridge-path
 trap 'echo terminated >> log; [ -e stubborn ] || exit' TERM
+[ -e immune ] && trap '' HUP
 echo started >> log
-while [ ! -e exit ]; do sleep 0.02; done
+while [ ! -e exit ]; do [ -e log ] || exit; sleep 0.02; done
 rm exit
 echo exited >> log
 "#;
 
-const BLUEMAP_SCRIPT: &str = "echo started >> bluemap-log; exec sleep 60";
+// Ends with SIGTERM or once its directory is deleted, but not with its session.
+const BLUEMAP_SCRIPT: &str =
+    "trap '' HUP; echo started >> bluemap-log; while [ -e bluemap-log ]; do sleep 0.02; done";
 
 /// Everything outside the daemon. Dropping it ends the tmux server.
 struct World {
@@ -185,6 +188,20 @@ impl World {
         server.send(hello);
         self.status_becomes("bridge:", "connected").await;
         server
+    }
+
+    fn tmux(&self, arguments: &[&str]) {
+        let status = Command::new("tmux")
+            .args(["-L", &self.tmux.label])
+            .args(arguments)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{arguments:?}");
+    }
+
+    /// Lets the server survive the end of its tmux session, as Java does while saving.
+    fn server_is_immune(&self) {
+        fs::write(self.server_directory.join("immune"), "").unwrap();
     }
 
     fn server_exits(&self) {
@@ -497,15 +514,102 @@ async fn killed_process_posts_a_notifying_message() {
     let world = World::new().await;
     let _daemon = world.daemon();
     drop(world.started().await);
-    let killed = Command::new("tmux")
-        .args(["-L", &world.tmux.label, "kill-session", "-t", "minecraft"])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    world.tmux(&["kill-session", "-t", "minecraft"]);
     world
         .posts_become(&[("Server stopped unexpectedly", NOTIFYING)])
         .await;
     world.status_becomes("server:", "stopped").await;
+}
+
+#[tokio::test]
+async fn restart_waits_for_a_process_that_outlives_its_session() {
+    let world = World::new().await;
+    world.server_is_immune();
+    let _daemon = world.daemon();
+    let mut server = world.started().await;
+    world.tmux(&["kill-session", "-t", "minecraft"]);
+    world
+        .status_becomes("server:", "running, but its console is gone")
+        .await;
+    assert_eq!(
+        world.error("server-start").await,
+        "server is already running"
+    );
+    assert!(world.posts().await.is_empty());
+
+    world.ok("server-restart").await;
+    assert_eq!(server.receive().await, json!({"type": "stop"}));
+    // Several polls go by.
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        world.status("server:").await,
+        "restarting, but its console is gone"
+    );
+    assert_eq!(world.server_log(), ["started"]);
+
+    drop(server);
+    world.server_exits();
+    world
+        .server_log_becomes(&["started", "exited", "started"])
+        .await;
+    world.status_becomes("server:", "starting").await;
+    world
+        .posts_become(&[("Server is restarting", SILENT)])
+        .await;
+}
+
+#[tokio::test]
+async fn sigterm_reaches_a_process_that_outlives_the_tmux_server() {
+    let world = World::new().await;
+    world.server_is_immune();
+    let _daemon = world.daemon();
+    drop(world.started().await);
+    world.status_becomes("bridge:", "not connected").await;
+    world.tmux(&["kill-server"]);
+    world
+        .status_becomes("server:", "running, but its console is gone")
+        .await;
+    world.ok("server-stop").await;
+    world.server_log_becomes(&["started", "terminated"]).await;
+    world
+        .posts_become(&[("Server is stopping", SILENT), ("Server stopped", SILENT)])
+        .await;
+}
+
+#[tokio::test]
+async fn start_is_refused_while_an_unknown_server_is_connected() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    let server = world.connect_mod_with(true, false).await;
+    assert_eq!(world.status("server:").await, "stopped");
+    let error = world.error("server-start").await;
+    assert!(error.contains("server-command stop"), "{error}");
+    assert_eq!(world.status("server:").await, "stopped");
+    drop(server);
+    world.status_becomes("bridge:", "not connected").await;
+    world.ok("server-start").await;
+    world.server_log_becomes(&["started"]).await;
+    world.posts_become(&[("Server is starting", SILENT)]).await;
+}
+
+#[tokio::test]
+async fn second_bluemap_is_refused_while_the_first_outlives_its_session() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    world.ok("bluemap-start").await;
+    let log = world.tmux.path("bluemap-log");
+    wait_for_file(&log).await;
+    world.tmux(&["kill-session", "-t", "bluemap"]);
+    world
+        .status_becomes("bluemap:", "running, but its console is gone")
+        .await;
+    assert_eq!(
+        world.error("bluemap-start").await,
+        "BlueMap is already running"
+    );
+    world.ok("bluemap-stop").await;
+    world.status_becomes("bluemap:", "stopped").await;
+    assert_eq!(wait_for_file(&log).await, "started\n");
 }
 
 #[tokio::test]
@@ -538,12 +642,11 @@ async fn failing_to_ask_tmux_is_not_taken_for_an_exit() {
     sleep(Duration::from_millis(200)).await;
     assert_eq!(world.status("server:").await, "running");
 
-    // Neither the bridge nor tmux can pass this on yet.
+    // The process can be told to stop without tmux.
     world.status_becomes("bridge:", "not connected").await;
     world.ok("server-stop").await;
-    assert_eq!(world.status("server:").await, "stopping");
-    set_mode(0o600);
     world.server_log_becomes(&["started", "terminated"]).await;
+    set_mode(0o600);
     world
         .posts_become(&[("Server is stopping", SILENT), ("Server stopped", SILENT)])
         .await;

@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
+use super::service::{Presence, Service};
 use super::supervisor::Request;
 use crate::bridge::{Bridge, BridgeStatus};
 use crate::config::BlueMapConfig;
@@ -13,19 +14,20 @@ use crate::discord::Outbound;
 use crate::lifecycle::{Conflict, Input, State};
 use crate::notice::Notice;
 use crate::protocol::{PROTOCOL_VERSION, ToMod};
-use crate::session::Session;
 
 const NO_ANSWER: &str = "no answer";
+const WITHOUT_CONSOLE: &str = ", but its console is gone";
 
 /// Carries out the commands that clients send.
 pub struct Commands<'a> {
     pub bridge: &'a Bridge,
     pub outbound: &'a Outbound,
     pub state: watch::Receiver<State>,
+    pub console_lost: watch::Receiver<bool>,
     pub requests: mpsc::Sender<Request>,
     pub discord_connected: watch::Receiver<bool>,
     pub bluemap: &'a BlueMapConfig,
-    pub bluemap_session: &'a Session,
+    pub bluemap_service: Mutex<Service>,
     /// How long `status` waits for each part to answer.
     pub query_limit: Duration,
     /// For requesting the map. Building one can fail on a host without CA certificates.
@@ -119,20 +121,22 @@ impl Commands<'_> {
     }
 
     async fn start_bluemap(&self) -> Result<String> {
-        if self.bluemap_session.exists().await? {
+        let mut service = self.bluemap_service.lock().await;
+        if service.presence().await? != Presence::Absent {
             bail!("BlueMap is already running");
         }
-        self.bluemap_session
+        service
             .spawn(&self.bluemap.directory, &self.bluemap.command, &[])
             .await?;
         Ok("BlueMap is starting".into())
     }
 
     async fn stop_bluemap(&self) -> Result<String> {
-        if !self.bluemap_session.exists().await? {
+        let mut service = self.bluemap_service.lock().await;
+        if service.presence().await? == Presence::Absent {
             bail!("BlueMap is not running");
         }
-        self.bluemap_session.terminate().await?;
+        service.terminate().await?;
         Ok("BlueMap is stopping".into())
     }
 
@@ -147,8 +151,12 @@ impl Commands<'_> {
         } else {
             "not connected"
         };
+        let mut server = self.state.borrow().to_string();
+        if *self.console_lost.borrow() {
+            server.push_str(WITHOUT_CONSOLE);
+        }
         [
-            ("server:", self.state.borrow().to_string()),
+            ("server:", server),
             ("players:", players),
             ("bridge:", self.bridge_status()),
             ("discord:", discord.into()),
@@ -182,9 +190,11 @@ impl Commands<'_> {
     }
 
     async fn bluemap_status(&self) -> String {
-        match timeout(self.query_limit, self.bluemap_session.exists()).await {
-            Ok(Ok(true)) => "running".into(),
-            Ok(Ok(false)) => "stopped".into(),
+        let presence = async { self.bluemap_service.lock().await.presence().await };
+        match timeout(self.query_limit, presence).await {
+            Ok(Ok(Presence::Running)) => "running".into(),
+            Ok(Ok(Presence::WithoutConsole)) => format!("running{WITHOUT_CONSOLE}"),
+            Ok(Ok(Presence::Absent)) => "stopped".into(),
             Ok(Err(error)) => format!("unknown: {error:#}"),
             Err(_) => format!("unknown: {NO_ANSWER}"),
         }
