@@ -14,7 +14,8 @@ use activator_rail::daemon::{Daemon, DiscordInbound, Timing, termination};
 use activator_rail::discord::GameMessage;
 use activator_rail::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
 use common::{DEADLINE, Tmux, command, wait_for_file};
-use nix::sys::signal::{Signal, raise};
+use nix::sys::signal::{Signal, kill, raise};
+use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -52,6 +53,7 @@ struct World {
     slow_stop_minutes: u64,
     map_url: String,
     reconnect_limit: Duration,
+    tmux_limit: Duration,
 }
 
 impl World {
@@ -71,6 +73,7 @@ impl World {
             server_directory,
             slow_stop_minutes: 5,
             reconnect_limit: Duration::from_secs(30),
+            tmux_limit: Duration::from_secs(30),
         };
         world.accept_posts(ResponseTemplate::new(204)).await;
         world
@@ -104,6 +107,7 @@ impl World {
             exit_poll: Duration::from_millis(20),
             query_limit: Duration::from_millis(500),
             reconnect_limit: self.reconnect_limit,
+            tmux_limit: self.tmux_limit,
         };
         let webhook = format!("{}/webhook-secret", self.web.uri());
         Daemon::open(config, webhook, &self.paths, &self.tmux.label, timing)
@@ -199,6 +203,19 @@ impl World {
         assert!(status.success(), "{arguments:?}");
     }
 
+    /// Makes tmux hang until the result is dropped.
+    fn hung_tmux(&self) -> HungTmux {
+        let output = Command::new("tmux")
+            .args(["-L", &self.tmux.label, "display-message", "-p", "#{pid}"])
+            .output()
+            .unwrap();
+        let pid = String::from_utf8(output.stdout).unwrap();
+        let pid = Pid::from_raw(pid.trim().parse().unwrap());
+        assert!(pid.as_raw() > 0);
+        kill(pid, Signal::SIGSTOP).unwrap();
+        HungTmux(pid)
+    }
+
     /// Lets the server survive the end of its tmux session, as Java does while saving.
     fn server_is_immune(&self) {
         fs::write(self.server_directory.join("immune"), "").unwrap();
@@ -265,6 +282,14 @@ impl World {
             .output()
             .await
             .unwrap()
+    }
+}
+
+struct HungTmux(Pid);
+
+impl Drop for HungTmux {
+    fn drop(&mut self) {
+        let _ = kill(self.0, Signal::SIGCONT);
     }
 }
 
@@ -610,6 +635,106 @@ async fn second_bluemap_is_refused_while_the_first_outlives_its_session() {
     world.ok("bluemap-stop").await;
     world.status_becomes("bluemap:", "stopped").await;
     assert_eq!(wait_for_file(&log).await, "started\n");
+}
+
+#[tokio::test]
+async fn hung_tmux_delays_neither_status_nor_shutdown() {
+    let world = World::new().await;
+    let daemon = world.daemon();
+    drop(world.started().await);
+    let hung = world.hung_tmux();
+    // The next poll is under way.
+    sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    let status = world.ok("status").await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(status.contains("server:   running\n"), "{status}");
+    assert!(status.contains("bluemap:  unknown: no answer"), "{status}");
+
+    let started = Instant::now();
+    daemon.stop().await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    drop(hung);
+    let server = Session::new(&world.tmux.label, SERVER_SESSION);
+    assert!(server.exists().await.unwrap());
+}
+
+#[tokio::test]
+async fn hung_tmux_is_given_up_on() {
+    let mut world = World::new().await;
+    world.tmux_limit = Duration::from_millis(300);
+    let _daemon = world.daemon();
+    drop(world.started().await);
+    world.status_becomes("bridge:", "not connected").await;
+    let hung = world.hung_tmux();
+    let started = Instant::now();
+    world.ok("server-stop").await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    world.server_log_becomes(&["started", "terminated"]).await;
+    assert_eq!(world.status("server:").await, "stopping");
+    drop(hung);
+    world.status_becomes("server:", "stopped").await;
+}
+
+#[tokio::test]
+async fn abandoned_request_is_not_carried_out_later() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    drop(world.started().await);
+    let hung = world.hung_tmux();
+    // The next poll is under way and holds up the request.
+    sleep(Duration::from_millis(200)).await;
+    let reply = timeout(Duration::from_millis(200), world.msg("server-stop")).await;
+    assert!(reply.is_err(), "{reply:?}");
+    sleep(Duration::from_millis(300)).await;
+    drop(hung);
+    // Answered after the earlier request.
+    assert_eq!(
+        world.error("server-start").await,
+        "server is already running"
+    );
+    assert_eq!(world.server_log(), ["started"]);
+    assert!(world.posts().await.is_empty());
+}
+
+/// A world where starting the server was attempted while tmux was hanging.
+async fn start_with_hung_tmux() -> (World, Running) {
+    let mut world = World::new().await;
+    world.tmux_limit = Duration::from_millis(300);
+    let daemon = world.daemon();
+    // Keeps a tmux server running.
+    world.ok("bluemap-start").await;
+    let hung = world.hung_tmux();
+    let error = world.error("server-start").await;
+    assert!(error.contains("cannot tell"), "{error}");
+    assert_eq!(world.status("server:").await, "starting");
+    assert_eq!(
+        world.error("server-start").await,
+        "server is already starting"
+    );
+    drop(hung);
+    (world, daemon)
+}
+
+#[tokio::test]
+async fn server_that_starts_late_is_not_started_twice() {
+    let (world, _daemon) = start_with_hung_tmux().await;
+    world.server_log_becomes(&["started"]).await;
+    let _server = world.connect_mod().await;
+    world.status_becomes("server:", "running").await;
+    assert_eq!(world.server_log(), ["started"]);
+    world
+        .posts_become(&[("Server is starting", SILENT), ("Server is online", SILENT)])
+        .await;
+}
+
+#[tokio::test]
+async fn stop_reaches_a_server_that_starts_late() {
+    let (world, _daemon) = start_with_hung_tmux().await;
+    world.ok("server-stop").await;
+    world.status_becomes("server:", "stopped").await;
+    let server = Session::new(&world.tmux.label, SERVER_SESSION);
+    assert!(!server.exists().await.unwrap());
 }
 
 #[tokio::test]

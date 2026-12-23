@@ -21,7 +21,7 @@ use crate::config::{BlueMapConfig, Config, Paths, Secrets, ServerConfig};
 use crate::control;
 use crate::discord::{self, GameMessage, Outbound};
 use crate::protocol::{FromMod, ToMod};
-use crate::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
+use crate::session::{BLUEMAP_SESSION, SERVER_SESSION, Session, TMUX_LIMIT};
 use crate::socket::{self, SocketFile};
 use commands::Commands;
 use service::{Presence, Service};
@@ -36,6 +36,8 @@ pub struct Timing {
     pub exit_poll: Duration,
     /// How long `status` waits for each part to answer.
     pub query_limit: Duration,
+    /// How long to wait for tmux to do anything.
+    pub tmux_limit: Duration,
     /// How long a disconnected bridge mod may leave a stop unconfirmed before
     /// the server process is sent SIGTERM.
     pub reconnect_limit: Duration,
@@ -46,6 +48,7 @@ impl Default for Timing {
         Timing {
             exit_poll: Duration::from_secs(1),
             query_limit: Duration::from_secs(3),
+            tmux_limit: TMUX_LIMIT,
             reconnect_limit: Duration::from_secs(30),
         }
     }
@@ -131,6 +134,8 @@ impl Daemon {
         let (forward, events) = mpsc::channel(CHANNEL_CAPACITY);
         let bridge = Bridge::listen(&bridge_socket, forward)?;
         let (control_file, control) = socket::listen(&paths.control_socket())?;
+        let service =
+            |name| Service::new(Session::new(tmux_label, name).with_limit(timing.tmux_limit));
         Ok(Daemon {
             control_file,
             control,
@@ -139,9 +144,9 @@ impl Daemon {
             outbound: Outbound::start(webhook_url, config.discord.avatar_url),
             server: config.server,
             server_env: vec![("ACTIVATOR_RAIL_BRIDGE".into(), bridge_variable.into())],
-            server_service: Service::new(Session::new(tmux_label, SERVER_SESSION)),
+            server_service: service(SERVER_SESSION),
             bluemap: config.bluemap,
-            bluemap_service: Service::new(Session::new(tmux_label, BLUEMAP_SESSION)),
+            bluemap_service: service(BLUEMAP_SESSION),
             timing,
             _lock: lock,
         })

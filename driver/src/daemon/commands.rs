@@ -5,7 +5,7 @@ use reqwest::Client;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
-use super::service::{Presence, Service};
+use super::service::{Presence, Service, SpawnError};
 use super::supervisor::Request;
 use crate::bridge::{Bridge, BridgeStatus};
 use crate::config::BlueMapConfig;
@@ -127,7 +127,8 @@ impl Commands<'_> {
         }
         service
             .spawn(&self.bluemap.directory, &self.bluemap.command, &[])
-            .await?;
+            .await
+            .map_err(|(SpawnError::Failed(error) | SpawnError::Unknown(error))| error)?;
         Ok("BlueMap is starting".into())
     }
 

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 
 use crate::process::Process;
 use crate::session::Session;
@@ -11,6 +11,13 @@ pub enum Presence {
     /// The process has outlived its tmux session, so nobody can attach to it.
     WithoutConsole,
     Absent,
+}
+
+pub enum SpawnError {
+    /// Nothing was started.
+    Failed(Error),
+    /// The process may be running, or start later.
+    Unknown(Error),
 }
 
 /// A process started in a tmux session. It may outlive the session, as Java
@@ -51,9 +58,22 @@ impl Service {
         dir: &Path,
         command: &[String],
         env: &[(String, String)],
-    ) -> Result<()> {
-        self.process = Some(self.session.spawn(dir, command, env).await?);
-        Ok(())
+    ) -> Result<(), SpawnError> {
+        let error = match self.session.spawn(dir, command, env).await {
+            Ok(process) => {
+                self.process = Some(process);
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        // tmux may have failed to answer, but not to start the process.
+        match self.find().await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(SpawnError::Failed(error)),
+            Err(_) => Err(SpawnError::Unknown(
+                error.context("cannot tell whether it was started"),
+            )),
+        }
     }
 
     /// Sends SIGTERM to the process, if there is one.

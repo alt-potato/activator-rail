@@ -1,13 +1,13 @@
 use std::pin::pin;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use tracing::{error, info, warn};
 
 use super::Timing;
-use super::service::{Presence, Service};
+use super::service::{Presence, Service, SpawnError};
 use crate::bridge::{Bridge, BridgeStatus};
 use crate::config::ServerConfig;
 use crate::discord::Outbound;
@@ -19,6 +19,14 @@ use crate::protocol::{FromMod, ToMod};
 const LAST_EVENTS_LIMIT: Duration = Duration::from_secs(1);
 // How long no event must arrive before the last one is taken to have been read.
 const QUIET_PERIOD: Duration = Duration::from_millis(50);
+// How long a step that is under way may delay the shutdown.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+enum Step {
+    Event(FromMod),
+    Request(Request),
+    Poll,
+}
 
 /// A request to start, stop or restart the server.
 pub struct Request {
@@ -86,7 +94,7 @@ impl<'a> Supervisor<'a> {
         self.console_lost.subscribe()
     }
 
-    /// Runs until `shutdown`, which never interrupts a step halfway.
+    /// Runs until `shutdown`, which interrupts a step only if it takes long.
     pub async fn run(
         mut self,
         mut events: mpsc::Receiver<FromMod>,
@@ -97,18 +105,43 @@ impl<'a> Supervisor<'a> {
         let mut polls = interval(self.timing.exit_poll);
         polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
+            let step = tokio::select! {
                 () = &mut shutdown => return,
-                Some(event) = events.recv() => self.observe(event).await,
-                Some(request) = requests.recv() => self.answer(request, &mut events).await,
-                _ = polls.tick() => self.check(&mut events).await,
+                Some(event) = events.recv() => Step::Event(event),
+                Some(request) = requests.recv() => Step::Request(request),
+                _ = polls.tick() => Step::Poll,
+            };
+            let mut stepping = pin!(self.take(step, &mut events));
+            tokio::select! {
+                () = &mut stepping => {}
+                () = &mut shutdown => {
+                    if timeout(SHUTDOWN_GRACE, stepping).await.is_err() {
+                        warn!("stopping in the middle of a step that takes too long");
+                    }
+                    return;
+                }
             }
         }
     }
 
+    async fn take(&mut self, step: Step, events: &mut mpsc::Receiver<FromMod>) {
+        match step {
+            Step::Event(event) => self.observe(event).await,
+            Step::Request(request) => self.answer(request, events).await,
+            Step::Poll => self.check(events).await,
+        }
+    }
+
     async fn answer(&mut self, request: Request, events: &mut mpsc::Receiver<FromMod>) {
+        // A client that has left was told, or assumes, that the request failed.
+        if request.answer.is_closed() {
+            return;
+        }
         // The process may have exited since the last poll.
         self.check(events).await;
+        if request.answer.is_closed() {
+            return;
+        }
         let changed = request
             .unless_changed
             .is_some_and(|seen| seen.has_changed().unwrap_or(true));
@@ -201,7 +234,9 @@ impl<'a> Supervisor<'a> {
         self.console_lost.send_replace(false);
         if let Err(error) = self.apply(Input::Exited).await {
             error!("cannot start the server again: {error:#}");
-            self.outbound.post(Notice::StoppedUnexpectedly);
+            if self.lifecycle.state() == State::Stopped {
+                self.outbound.post(Notice::StoppedUnexpectedly);
+            }
         }
     }
 
@@ -209,30 +244,35 @@ impl<'a> Supervisor<'a> {
     async fn apply(&mut self, input: Input) -> Result<()> {
         let actions = self.lifecycle.apply(input)?;
         self.publish();
+        let mut outcome = Ok(());
         for action in actions {
             match action {
                 Action::Post(notice) => self.outbound.post(notice),
                 Action::RequestStop => self.request_stop().await,
-                Action::Spawn => {
-                    if let Err(error) = self.spawn().await {
+                Action::Spawn => match self.spawn().await {
+                    Ok(()) => {}
+                    Err(SpawnError::Failed(error)) => {
                         // Nothing ran, so there is no exit to post; the caller reports the error.
                         self.lifecycle.apply(Input::Exited)?;
                         self.publish();
                         return Err(error);
                     }
-                }
+                    // The next polls find out, and until then it counts as starting.
+                    Err(SpawnError::Unknown(error)) => outcome = Err(error),
+                },
             }
         }
-        Ok(())
+        outcome
     }
 
-    async fn spawn(&mut self) -> Result<()> {
+    async fn spawn(&mut self) -> Result<(), SpawnError> {
         // A daemon that starts after a server lost its session does not know the process.
-        ensure!(
-            self.bridge.status() != BridgeStatus::Connected,
-            "a server without a console is still running, \
-             stop it with: activator-rail msg server-command stop"
-        );
+        if self.bridge.status() == BridgeStatus::Connected {
+            return Err(SpawnError::Failed(anyhow!(
+                "a server without a console is still running, \
+                 stop it with: activator-rail msg server-command stop"
+            )));
+        }
         self.server
             .spawn(&self.config.directory, &self.config.command, &self.env)
             .await

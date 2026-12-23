@@ -1,14 +1,19 @@
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use tokio::time::timeout;
 
 use crate::process::Process;
 
 pub const TMUX_LABEL: &str = "activator-rail";
 pub const SERVER_SESSION: &str = "minecraft";
 pub const BLUEMAP_SESSION: &str = "bluemap";
+
+/// How long tmux may take, unless told otherwise.
+pub const TMUX_LIMIT: Duration = Duration::from_secs(3);
 
 const PANE_PID: &str = "#{pane_pid}";
 
@@ -27,6 +32,7 @@ const CONSOLE_ONLY: &[&str] = &[
 pub struct Session {
     tmux_label: String,
     name: String,
+    limit: Duration,
 }
 
 impl Session {
@@ -34,7 +40,13 @@ impl Session {
         Session {
             tmux_label: tmux_label.into(),
             name: name.into(),
+            limit: TMUX_LIMIT,
         }
+    }
+
+    /// Changes how long to wait for tmux.
+    pub fn with_limit(self, limit: Duration) -> Session {
+        Session { limit, ..self }
     }
 
     pub async fn exists(&self) -> Result<bool> {
@@ -43,6 +55,7 @@ impl Session {
     }
 
     /// Runs `command` directly, without a shell, as the session's only process.
+    /// If tmux does not answer in time, it may still do so later.
     pub async fn spawn(
         &self,
         dir: &Path,
@@ -67,14 +80,12 @@ impl Session {
         arguments.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
         arguments.extend_from_slice(command);
 
-        let output = self
-            .tmux()
+        let mut tmux = self.tmux();
+        tmux
             // Run in one invocation, ahead of the session, so nobody can attach first.
             .args(CONSOLE_ONLY)
-            .args(arguments.iter().map(|argument| literal(argument)))
-            .output()
-            .await
-            .context("cannot run tmux")?;
+            .args(arguments.iter().map(|argument| literal(argument)));
+        let output = self.output(&mut tmux).await?;
         ensure!(
             output.status.success(),
             "cannot start session {}: {}",
@@ -131,6 +142,13 @@ impl Session {
         command
     }
 
+    async fn output(&self, tmux: &mut tokio::process::Command) -> Result<Output> {
+        timeout(self.limit, tmux.kill_on_drop(true).output())
+            .await
+            .context("tmux did not answer in time")?
+            .context("cannot run tmux")
+    }
+
     // Without `=`, tmux also matches sessions that merely start with the name.
     fn exact_name(&self) -> String {
         format!("={}", self.name)
@@ -140,12 +158,7 @@ impl Session {
     async fn query(&self, arguments: &[&str]) -> Result<Option<String>> {
         let mut retries = 3;
         loop {
-            let output = self
-                .tmux()
-                .args(arguments)
-                .output()
-                .await
-                .context("cannot run tmux")?;
+            let output = self.output(self.tmux().args(arguments)).await?;
             if output.status.success() {
                 return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
             }

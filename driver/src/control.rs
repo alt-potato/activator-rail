@@ -9,9 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tracing::debug;
 
 use crate::socket;
@@ -47,6 +47,7 @@ const REQUEST_LIMIT: usize = 64 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 // Longer than the bridge mod may take to answer a console command.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const DEPARTURE_POLL: Duration = Duration::from_millis(100);
 const ERROR_PREFIX: &str = "error: ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -179,7 +180,15 @@ where
         .await
         .unwrap_or_else(|_| Err(anyhow!("the command did not arrive in time")));
     let outcome = match request {
-        Ok(request) => answer(request).await,
+        Ok(request) => tokio::select! {
+            // In this order, so that nothing runs for a client that has given up.
+            biased;
+            () = departure(&stream) => {
+                debug!("a client left before its command was done");
+                return;
+            }
+            outcome = async { answer(request).await } => outcome,
+        },
         Err(error) => Err(error),
     };
     let reply = outcome.unwrap_or_else(|error| format!("{ERROR_PREFIX}{error:#}"));
@@ -188,6 +197,14 @@ where
         Ok(Ok(())) => {}
         Ok(Err(error)) => debug!("cannot reply to a command: {error}"),
         Err(_) => debug!("a client did not take its reply"),
+    }
+}
+
+/// Completes when the client has closed both sides of the connection.
+async fn departure(stream: &UnixStream) {
+    // A closed connection counts as writable, so there is no waiting for it.
+    while !matches!(stream.ready(Interest::WRITABLE).await, Ok(ready) if ready.is_write_closed()) {
+        sleep(DEPARTURE_POLL).await;
     }
 }
 
@@ -213,6 +230,7 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
+    use tokio::sync::mpsc;
     use tokio::time::Instant;
 
     use super::*;
@@ -350,6 +368,56 @@ mod tests {
             assert!(started.elapsed().as_secs() > 10);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_takes_its_command_with_it() {
+        struct OnDrop(mpsc::UnboundedSender<()>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (dropped, mut drops) = mpsc::unbounded_channel();
+        let answer = |_| {
+            let guard = OnDrop(dropped.clone());
+            async move {
+                let _guard = guard;
+                std::future::pending().await
+            }
+        };
+        let client = async {
+            let patience = Duration::from_millis(100);
+            assert!(timeout(patience, send(&path, "hang")).await.is_err());
+            timeout(Duration::from_secs(5), drops.recv()).await.unwrap()
+        };
+        tokio::select! {
+            () = serve(&listener, answer) => unreachable!(),
+            _ = client => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_whose_client_has_left_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut early = StdUnixStream::connect(&path).unwrap();
+        std::io::Write::write_all(&mut early, b"early").unwrap();
+        drop(early);
+        let (ran, mut runs) = mpsc::unbounded_channel();
+        let answer = |command| {
+            ran.send(command).unwrap();
+            async { Ok("done".into()) }
+        };
+        tokio::select! {
+            () = serve(&listener, answer) => unreachable!(),
+            reply = send(&path, "late") => assert_eq!(reply.unwrap(), "done"),
+        }
+        assert_eq!(runs.try_recv().unwrap(), "late");
     }
 
     #[tokio::test]
