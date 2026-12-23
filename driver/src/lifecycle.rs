@@ -32,15 +32,21 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conflict(pub State);
 
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            State::Stopped => "stopped",
+            State::Starting => "starting",
+            State::Running => "running",
+            State::Stopping { restart: false } => "stopping",
+            State::Stopping { restart: true } => "restarting",
+        })
+    }
+}
+
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.0 {
-            State::Stopped => "server is already stopped",
-            State::Starting => "server is already starting",
-            State::Running => "server is already running",
-            State::Stopping { restart: false } => "server is already stopping",
-            State::Stopping { restart: true } => "server is already restarting",
-        })
+        write!(f, "server is already {}", self.0)
     }
 }
 

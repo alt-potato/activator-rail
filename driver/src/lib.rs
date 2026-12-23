@@ -1,7 +1,10 @@
 pub mod bridge;
 pub mod config;
+pub mod control;
+pub mod daemon;
 pub mod discord;
 pub mod lifecycle;
 pub mod notice;
 pub mod protocol;
 pub mod session;
+pub mod socket;

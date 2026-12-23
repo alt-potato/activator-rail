@@ -1,40 +1,18 @@
+mod common;
+
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use activator_rail::session::Session;
+use common::{DEADLINE, Tmux, command, wait_for_file};
 use nix::pty::{Winsize, openpty};
-use tempfile::TempDir;
 use tokio::time::{Instant, sleep};
 
-const DEADLINE: Duration = Duration::from_secs(10);
-
-/// A private tmux server, killed when dropped.
-struct Tmux {
-    label: String,
-    dir: TempDir,
-}
-
 impl Tmux {
-    fn new() -> Tmux {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        Tmux {
-            label: format!("activator-rail-test-{}-{count}", std::process::id()),
-            dir: tempfile::tempdir().unwrap(),
-        }
-    }
-
     fn session(&self, name: &str) -> Session {
         Session::new(&self.label, name)
-    }
-
-    fn path(&self, file: &str) -> PathBuf {
-        self.dir.path().join(file)
     }
 
     fn run(&self, arguments: &[&str]) -> String {
@@ -52,35 +30,6 @@ impl Tmux {
             .spawn(self.dir.path(), &command(&["sh", "-c", script]), &[])
             .await
             .unwrap();
-    }
-}
-
-impl Drop for Tmux {
-    fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .args(["-L", &self.label, "kill-server"])
-            .output();
-        let tmp = std::env::var_os("TMUX_TMPDIR").unwrap_or_else(|| "/tmp".into());
-        let uid = self.dir.path().metadata().unwrap().uid();
-        let socket = Path::new(&tmp)
-            .join(format!("tmux-{uid}"))
-            .join(&self.label);
-        let _ = fs::remove_file(socket);
-    }
-}
-
-fn command(arguments: &[&str]) -> Vec<String> {
-    arguments.iter().map(|&argument| argument.into()).collect()
-}
-
-async fn wait_for_file(path: &Path) -> String {
-    let deadline = Instant::now() + DEADLINE;
-    loop {
-        if let Ok(contents) = fs::read_to_string(path) {
-            return contents;
-        }
-        assert!(Instant::now() < deadline, "no {}", path.display());
-        sleep(Duration::from_millis(20)).await;
     }
 }
 

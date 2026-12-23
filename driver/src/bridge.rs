@@ -1,16 +1,12 @@
 //! The Unix socket that the bridge mod connects to.
 
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder, Permissions};
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -18,18 +14,18 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{sleep, timeout};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::protocol::{FromMod, PROTOCOL_VERSION, ToMod};
+use crate::socket::{self, SocketFile};
 
 const LINE_LIMIT: usize = 1 << 20;
 const OUTGOING_CAPACITY: usize = 64;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 // How long to go on reading once nothing more can be written.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const NOT_CONNECTED: &str = "the bridge mod is not connected";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,15 +37,11 @@ pub enum BridgeStatus {
 
 /// Listens for the bridge mod, one connection at a time.
 pub struct Bridge {
-    path: PathBuf,
-    // Tells this bridge's socket file from a later one at the same path.
-    socket: FileId,
+    // Before the accepting task, which owns the listener, as fields drop in order.
+    _socket: SocketFile,
+    _accepting: JoinSet<()>,
     shared: Arc<Shared>,
-    accepting: JoinHandle<()>,
 }
-
-/// Device and inode.
-type FileId = (u64, u64);
 
 struct Shared {
     state: Mutex<State>,
@@ -76,18 +68,18 @@ struct Connection {
 impl Bridge {
     /// Forwards every message but replies to `events`, starting with each hello.
     pub fn listen(path: &Path, events: mpsc::Sender<FromMod>) -> Result<Bridge> {
-        let (listener, socket) =
-            bind(path).with_context(|| format!("cannot listen on {}", path.display()))?;
+        let (socket, listener) = socket::listen(path)?;
         let (backlog, queued) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             events: backlog,
         });
         tokio::spawn(forward(queued, events));
+        let mut accepting = JoinSet::new();
+        accepting.spawn(accept(listener, shared.clone()));
         Ok(Bridge {
-            path: path.into(),
-            socket,
-            accepting: tokio::spawn(accept(listener, shared.clone())),
+            _socket: socket,
+            _accepting: accepting,
             shared,
         })
     }
@@ -145,18 +137,6 @@ impl Bridge {
     }
 }
 
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        // While this bridge still listens, no other socket can have its inode.
-        if file_id(&self.path).is_ok_and(|found| found == self.socket)
-            && let Err(error) = fs::remove_file(&self.path)
-        {
-            warn!("cannot remove {}: {error}", self.path.display());
-        }
-        self.accepting.abort();
-    }
-}
-
 impl Connection {
     fn send(&self, message: ToMod) -> Result<()> {
         self.outgoing
@@ -184,60 +164,6 @@ impl State {
     }
 }
 
-fn file_id(path: &Path) -> io::Result<FileId> {
-    let metadata = fs::symlink_metadata(path)?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-fn bind(path: &Path) -> Result<(UnixListener, FileId)> {
-    let parent = path.parent().context("the path has no directory")?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)
-        .with_context(|| format!("cannot create {}", parent.display()))?;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.file_type().is_socket(),
-                "a file that is not a socket is in the way"
-            );
-            match StdUnixStream::connect(path) {
-                Ok(_) => bail!("another process is already listening there"),
-                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
-                Err(error) => return Err(error).context("cannot tell whether it is in use"),
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-
-    // A new socket is open to whoever the umask allows, so it is restricted
-    // inside a private directory and only then moved into place.
-    let staging = parent.join(format!(".{}", std::process::id()));
-    let staged = staging.join("s");
-    let clear_staging = || {
-        let _ = fs::remove_file(&staged);
-        let _ = fs::remove_dir(&staging);
-    };
-    // A crash may have left one behind under the same process ID.
-    clear_staging();
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&staging)
-        .with_context(|| format!("cannot create {}", staging.display()))?;
-    let bound = StdUnixListener::bind(&staged).and_then(|listener| {
-        fs::set_permissions(&staged, Permissions::from_mode(0o600))?;
-        let socket = file_id(&staged)?;
-        fs::rename(&staged, path)?;
-        listener.set_nonblocking(true)?;
-        Ok((listener, socket))
-    });
-    clear_staging();
-    let (listener, socket) = bound?;
-    Ok((UnixListener::from_std(listener)?, socket))
-}
-
 async fn forward(mut queued: mpsc::UnboundedReceiver<FromMod>, events: mpsc::Sender<FromMod>) {
     while let Some(message) = queued.recv().await {
         if events.send(message).await.is_err() {
@@ -250,15 +176,8 @@ async fn accept(listener: UnixListener, shared: Arc<Shared>) {
     // Dropped with this task, which closes every connection.
     let mut connections = JoinSet::new();
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                connections.spawn(serve(stream, shared.clone()));
-            }
-            Err(error) => {
-                warn!("cannot accept a bridge connection: {error}");
-                sleep(ACCEPT_RETRY_DELAY).await;
-            }
-        }
+        let stream = socket::accept(&listener).await;
+        connections.spawn(serve(stream, shared.clone()));
         while connections.try_join_next().is_some() {}
     }
 }
@@ -455,7 +374,7 @@ mod tests {
     use std::io::Write;
     use std::net::Shutdown;
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener as StdUnixListener;
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -481,7 +400,10 @@ mod tests {
         }
 
         fn with_capacity(capacity: usize) -> Setup {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
             let (sender, events) = mpsc::channel(capacity);
             let bridge = Bridge::listen(&dir.path().join("bridge.sock"), sender).unwrap();
             Setup {

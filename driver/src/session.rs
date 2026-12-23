@@ -9,6 +9,7 @@ use nix::unistd::Pid;
 
 pub const TMUX_LABEL: &str = "activator-rail";
 pub const SERVER_SESSION: &str = "minecraft";
+pub const BLUEMAP_SESSION: &str = "bluemap";
 
 // An attached user must not be able to hide or destroy a session's process, so only
 // detaching and scrolling are bound. Mouse menus can do both, hence no mouse.
