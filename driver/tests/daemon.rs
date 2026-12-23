@@ -27,10 +27,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const SILENT: bool = false;
 const NOTIFYING: bool = true;
 
-// Logs what happens to it and runs until told to exit, or until SIGTERM.
+// Logs what happens to it and runs until told to exit, or until SIGTERM if
+// it is not stubborn.
 const SERVER_SCRIPT: &str = r#"
 printf %s "$ACTIVATOR_RAIL_BRIDGE" > tmp && mv tmp bridge-path
-trap 'echo terminated >> log; exit' TERM
+trap 'echo terminated >> log; [ -e stubborn ] || exit' TERM
 echo started >> log
 while [ ! -e exit ]; do sleep 0.02; done
 rm exit
@@ -47,6 +48,7 @@ struct World {
     server_directory: PathBuf,
     slow_stop_minutes: u64,
     map_url: String,
+    reconnect_limit: Duration,
 }
 
 impl World {
@@ -65,6 +67,7 @@ impl World {
             web,
             server_directory,
             slow_stop_minutes: 5,
+            reconnect_limit: Duration::from_secs(30),
         };
         world.accept_posts(ResponseTemplate::new(204)).await;
         world
@@ -97,6 +100,7 @@ impl World {
         let timing = Timing {
             exit_poll: Duration::from_millis(20),
             query_limit: Duration::from_millis(500),
+            reconnect_limit: self.reconnect_limit,
         };
         let webhook = format!("{}/webhook-secret", self.web.uri());
         Daemon::open(config, webhook, &self.paths, &self.tmux.label, timing)
@@ -540,6 +544,55 @@ async fn failing_to_ask_tmux_is_not_taken_for_an_exit() {
     assert_eq!(world.status("server:").await, "stopping");
     set_mode(0o600);
     world.server_log_becomes(&["started", "terminated"]).await;
+    world
+        .posts_become(&[("Server is stopping", SILENT), ("Server stopped", SILENT)])
+        .await;
+}
+
+#[tokio::test]
+async fn stop_is_requested_again_if_the_mod_reconnects_without_having_seen_it() {
+    let world = World::new().await;
+    let _daemon = world.daemon();
+    let server = world.started().await;
+    world.ok("server-restart").await;
+    drop(server);
+    let mut server = world.connect_mod_with(true, false).await;
+    assert_eq!(server.receive().await, json!({"type": "stop"}));
+    assert_eq!(world.status("server:").await, "restarting");
+    drop(server);
+    world.server_exits();
+    world
+        .server_log_becomes(&["started", "exited", "started"])
+        .await;
+    world
+        .posts_become(&[("Server is restarting", SILENT)])
+        .await;
+}
+
+#[tokio::test]
+async fn stop_sends_sigterm_once_if_the_mod_stays_away() {
+    let mut world = World::new().await;
+    world.reconnect_limit = Duration::from_millis(100);
+    fs::write(world.server_directory.join("stubborn"), "").unwrap();
+    let _daemon = world.daemon();
+    let mut server = world.started().await;
+    world.ok("server-stop").await;
+    assert_eq!(server.receive().await, json!({"type": "stop"}));
+    // Nothing happens for as long as the mod is there.
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.server_log(), ["started"]);
+
+    drop(server);
+    world.server_log_becomes(&["started", "terminated"]).await;
+    let mut server = world.connect_mod_with(true, false).await;
+    assert_eq!(server.receive().await, json!({"type": "stop"}));
+    drop(server);
+    world.status_becomes("bridge:", "not connected").await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.server_log(), ["started", "terminated"]);
+    assert_eq!(world.status("server:").await, "stopping");
+
+    world.server_exits();
     world
         .posts_become(&[("Server is stopping", SILENT), ("Server stopped", SILENT)])
         .await;

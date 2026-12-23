@@ -104,6 +104,13 @@ impl Lifecycle {
                 self.begin_stop(false);
                 vec![]
             }
+            // The stop never reached the server, or it would be stopping.
+            (
+                Stopping { .. },
+                Input::BridgeHello {
+                    stopping: false, ..
+                },
+            ) => vec![RequestStop],
             (Starting, Input::BridgeHello { ready: true, .. }) => {
                 self.state = Running;
                 // An adopted server was most likely announced before the driver restarted.
@@ -383,22 +390,30 @@ mod tests {
     }
 
     #[test]
+    fn hello_from_a_server_that_missed_the_stop_requests_it_again() {
+        for first in [Input::Stop, Input::Restart, Input::StopObserved] {
+            let mut lifecycle = running();
+            lifecycle.apply(first).unwrap();
+            lifecycle.apply(Input::StopTimedOut).unwrap();
+            let state = lifecycle.state();
+            for ready in [true, false] {
+                let hello = Input::BridgeHello {
+                    ready,
+                    stopping: false,
+                };
+                assert_step(&mut lifecycle, hello, &[Action::RequestStop], state);
+            }
+            assert_step(&mut lifecycle, Input::StopTimedOut, &[], state);
+        }
+    }
+
+    #[test]
     fn late_events_do_not_disturb_a_stop() {
-        let loading_hello = Input::BridgeHello {
-            ready: false,
-            stopping: false,
-        };
         for first in [Input::Stop, Input::Restart] {
             let mut lifecycle = running();
             lifecycle.apply(first).unwrap();
             let state = lifecycle.state();
-            for input in [
-                Input::Ready,
-                RUNNING_HELLO,
-                STOPPING_HELLO,
-                loading_hello,
-                Input::StopObserved,
-            ] {
+            for input in [Input::Ready, STOPPING_HELLO, Input::StopObserved] {
                 assert_step(&mut lifecycle, input, &[], state);
             }
         }

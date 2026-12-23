@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use tracing::{error, info, warn};
 
+use super::Timing;
 use crate::bridge::{Bridge, BridgeStatus};
 use crate::config::ServerConfig;
 use crate::discord::Outbound;
@@ -27,19 +28,27 @@ pub struct Request {
     pub answer: oneshot::Sender<Result<()>>,
 }
 
+/// A stop that is under way.
+struct Stop {
+    since: Instant,
+    disconnected_since: Option<Instant>,
+    /// Set once the process has been sent SIGTERM, which happens once at most.
+    terminated: bool,
+    /// Set while the server could be asked to stop in no way at all.
+    undelivered: bool,
+}
+
 /// Follows the server's lifecycle and carries out what it calls for.
 pub struct Supervisor<'a> {
     lifecycle: Lifecycle,
     state: watch::Sender<State>,
-    stopping_since: Option<Instant>,
-    // Set while the server could be asked to stop in no way at all.
-    stop_undelivered: bool,
+    stop: Option<Stop>,
     config: ServerConfig,
     env: Vec<(String, String)>,
     session: Session,
     bridge: &'a Bridge,
     outbound: &'a Outbound,
-    exit_poll: Duration,
+    timing: Timing,
 }
 
 impl<'a> Supervisor<'a> {
@@ -50,20 +59,19 @@ impl<'a> Supervisor<'a> {
         session: Session,
         bridge: &'a Bridge,
         outbound: &'a Outbound,
-        exit_poll: Duration,
+        timing: Timing,
     ) -> Supervisor<'a> {
         let lifecycle = Lifecycle::new(adopted);
         Supervisor {
             state: watch::Sender::new(lifecycle.state()),
             lifecycle,
-            stopping_since: None,
-            stop_undelivered: false,
+            stop: None,
             config,
             env,
             session,
             bridge,
             outbound,
-            exit_poll,
+            timing,
         }
     }
 
@@ -79,7 +87,7 @@ impl<'a> Supervisor<'a> {
         shutdown: impl Future<Output = ()>,
     ) {
         let mut shutdown = pin!(shutdown);
-        let mut polls = interval(self.exit_poll);
+        let mut polls = interval(self.timing.exit_poll);
         polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -131,7 +139,7 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    /// Notices what happens without an event: an exit, or a stop that takes long.
+    /// Notices what happens without an event: an exit, or a stop that makes no progress.
     async fn check(&mut self, events: &mut mpsc::Receiver<FromMod>) {
         if self.lifecycle.state() != State::Stopped {
             match self.session.exists().await {
@@ -140,15 +148,25 @@ impl<'a> Supervisor<'a> {
                 Err(error) => warn!("cannot tell whether the server is running: {error:#}"),
             }
         }
-        if self.stop_undelivered {
+        let connected = self.bridge.status() == BridgeStatus::Connected;
+        let Some(stop) = &mut self.stop else {
+            return;
+        };
+        let slow_stop = Duration::from_secs(self.config.slow_stop_minutes.saturating_mul(60));
+        let is_slow = stop.since.elapsed() >= slow_stop;
+        if connected {
+            stop.disconnected_since = None;
+        } else {
+            let since = stop.disconnected_since.get_or_insert_with(Instant::now);
+            // The stop may have been lost with the connection.
+            if since.elapsed() >= self.timing.reconnect_limit {
+                self.terminate().await;
+            }
+        }
+        if self.stop.as_ref().is_some_and(|stop| stop.undelivered) {
             self.request_stop().await;
         }
-        let limit = Duration::from_secs(self.config.slow_stop_minutes.saturating_mul(60));
-        if self
-            .stopping_since
-            .is_some_and(|since| since.elapsed() >= limit)
-            && let Err(error) = self.apply(Input::StopTimedOut).await
-        {
+        if is_slow && let Err(error) = self.apply(Input::StopTimedOut).await {
             error!("cannot report a slow stop: {error:#}");
         }
     }
@@ -204,19 +222,41 @@ impl<'a> Supervisor<'a> {
         });
         if changed {
             info!("the server is {state}");
-            self.stop_undelivered = false;
-            self.stopping_since = matches!(state, State::Stopping { .. }).then(Instant::now);
+            self.stop = matches!(state, State::Stopping { .. }).then(|| Stop {
+                since: Instant::now(),
+                disconnected_since: None,
+                terminated: false,
+                undelivered: false,
+            });
         }
     }
 
     async fn request_stop(&mut self) {
-        self.stop_undelivered = false;
-        if let Err(error) = self.bridge.send(ToMod::Stop) {
-            info!("sending SIGTERM to the server: {error}");
-            if let Err(error) = self.session.terminate().await {
-                warn!("cannot ask the server to stop, trying again: {error:#}");
-                self.stop_undelivered = true;
+        match self.bridge.send(ToMod::Stop) {
+            Ok(()) => {
+                if let Some(stop) = &mut self.stop {
+                    stop.undelivered = false;
+                }
+            }
+            Err(error) => {
+                info!("cannot ask the bridge mod to stop the server: {error}");
+                self.terminate().await;
             }
         }
+    }
+
+    /// Sends SIGTERM to the server, unless this stop has already done so.
+    async fn terminate(&mut self) {
+        let Some(stop) = self.stop.as_mut().filter(|stop| !stop.terminated) else {
+            return;
+        };
+        match self.session.terminate().await {
+            Ok(()) => {
+                info!("sent SIGTERM to the server");
+                stop.terminated = true;
+            }
+            Err(error) => warn!("cannot send SIGTERM to the server, trying again: {error:#}"),
+        }
+        stop.undelivered = !stop.terminated;
     }
 }

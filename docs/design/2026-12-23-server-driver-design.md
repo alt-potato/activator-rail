@@ -82,7 +82,7 @@ Minecraft and BlueMap each run in a named session on a dedicated tmux server (`t
 States: `stopped`, `starting`, `running`, `stopping`.
 
 - **Start:** create the session. The state becomes `running` when the mod reports the server is ready.
-- **Stop:** ask the mod to stop the server. If the mod is not connected, send SIGTERM to the server process. The stop is complete only when that process has exited.
+- **Stop:** ask the mod to stop the server. If the mod is not connected, send SIGTERM to the server process. A mod that reconnects without knowing of the stop is asked again, and if it stays disconnected for 30 seconds, the process is sent SIGTERM, at most once per stop. The stop is complete only when that process has exited.
 - **Restart:** stop, wait for the exit, then start.
 - **Slow stop:** after a configurable time (5 minutes by default), post a notifying warning and keep waiting. Never kill.
 - **Unexpected stop:** any exit that was requested neither through the driver nor by an in-game or console `stop` command. It is posted as "Server stopped unexpectedly".

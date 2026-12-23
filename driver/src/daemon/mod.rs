@@ -34,6 +34,9 @@ pub struct Timing {
     pub exit_poll: Duration,
     /// How long `status` waits for each part to answer.
     pub query_limit: Duration,
+    /// How long a disconnected bridge mod may leave a stop unconfirmed before
+    /// the server process is sent SIGTERM.
+    pub reconnect_limit: Duration,
 }
 
 impl Default for Timing {
@@ -41,6 +44,7 @@ impl Default for Timing {
         Timing {
             exit_poll: Duration::from_secs(1),
             query_limit: Duration::from_secs(3),
+            reconnect_limit: Duration::from_secs(30),
         }
     }
 }
@@ -160,7 +164,7 @@ impl Daemon {
             self.server_session,
             &self.bridge,
             &self.outbound,
-            self.timing.exit_poll,
+            self.timing,
         );
         let commands = Commands {
             bridge: &self.bridge,
