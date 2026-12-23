@@ -189,6 +189,8 @@ Both sockets live in `$XDG_RUNTIME_DIR/activator-rail/`, accessible only to the 
 
 Modded death and advancement text must render as readable English on a dedicated server, including Fabric mods loaded through Connector.
 
+Forge loads the mods' own English text only on clients. While the driver is in use, the bridge mod therefore reads `assets/*/lang/en_us.json` from every loaded mod and uses it for keys the server's language lacks. Text sent to players stays translatable. What remains to check is one modded death on the real server, from a Forge mod and from a Fabric mod.
+
 ## Repository conventions
 
 - Conventional commits, with no co-author lines.

@@ -26,6 +26,7 @@ public final class ActivatorRailBridge {
 
     @SubscribeEvent
     public void onServerAboutToStart(ServerAboutToStartEvent event) {
+        ModLanguage.install();
         MinecraftServer server = event.getServer();
         GameActions actions = new GameActions(server, this);
         client = new BridgeClient(Path.of(socket), () -> {
