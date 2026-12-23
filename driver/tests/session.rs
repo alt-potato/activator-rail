@@ -241,7 +241,11 @@ async fn attached_client_cannot_open_a_window() {
     }
 
     // Ctrl-b c, then Ctrl-b d: once detached, the first has been handled.
-    keyboard.write_all(b"\x02c\x02d").unwrap();
+    for key in b"\x02c\x02d" {
+        keyboard.write_all(&[*key]).unwrap();
+        // Older versions of tmux take keys in quick succession for pasted text.
+        sleep(Duration::from_millis(20)).await;
+    }
     while client.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "client did not detach");
         sleep(Duration::from_millis(20)).await;
