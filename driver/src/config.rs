@@ -1,0 +1,318 @@
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub bluemap: BlueMapConfig,
+    pub discord: DiscordConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    pub directory: PathBuf,
+    pub command: Vec<String>,
+    #[serde(default = "default_slow_stop_minutes")]
+    pub slow_stop_minutes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlueMapConfig {
+    pub directory: PathBuf,
+    pub command: Vec<String>,
+    pub health_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordConfig {
+    pub channel_id: u64,
+    pub avatar_url: String,
+}
+
+fn default_slow_stop_minutes() -> u64 {
+    5
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Secrets {
+    pub bot_token: String,
+    pub webhook_url: String,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let config: Config =
+            toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("invalid {}", path.display()))?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.server.command.is_empty(), "server.command is empty");
+        ensure!(!self.bluemap.command.is_empty(), "bluemap.command is empty");
+        ensure!(
+            self.discord.avatar_url.contains("{uuid}"),
+            "discord.avatar_url must contain {{uuid}}"
+        );
+        Ok(())
+    }
+}
+
+impl Secrets {
+    pub fn load(path: &Path) -> Result<Secrets> {
+        let unreadable = || format!("cannot read {}", path.display());
+        let mut file = File::open(path).with_context(unreadable)?;
+        let mode = file
+            .metadata()
+            .with_context(unreadable)?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            bail!(
+                "{} is accessible to other users; run `chmod 600` on it",
+                path.display()
+            );
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).with_context(unreadable)?;
+        // The parser's error quotes the file, so only its position is kept.
+        toml::from_str(&text).map_err(|error: toml::de::Error| {
+            let start = error.span().map_or(0, |span| span.start);
+            let line = text[..start].matches('\n').count() + 1;
+            anyhow!(
+                "invalid {} at line {line}: expected only the strings bot_token and webhook_url",
+                path.display()
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Paths> {
+        Paths::from_lookup(|name| std::env::var_os(name))
+    }
+
+    fn from_lookup(var: impl Fn(&str) -> Option<OsString>) -> Result<Paths> {
+        // The XDG specification says to ignore empty and relative values.
+        let dir = |name| {
+            var(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let config_home = dir("XDG_CONFIG_HOME")
+            .or_else(|| dir("HOME").map(|home| home.join(".config")))
+            .context("neither XDG_CONFIG_HOME nor HOME is set")?;
+        let runtime_home = dir("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+        Ok(Paths {
+            config_dir: config_home.join("activator-rail"),
+            runtime_dir: runtime_home.join("activator-rail"),
+        })
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn secrets_file(&self) -> PathBuf {
+        self.config_dir.join("secrets.toml")
+    }
+
+    pub fn bridge_socket(&self) -> PathBuf {
+        self.runtime_dir.join("bridge.sock")
+    }
+
+    pub fn control_socket(&self) -> PathBuf {
+        self.runtime_dir.join("control.sock")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../examples/config.toml");
+    const SECRETS: &str = "bot_token = \"token\"\nwebhook_url = \"https://example.invalid/hook\"\n";
+
+    fn file(contents: &str, mode: u32) -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.toml");
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        (dir, path)
+    }
+
+    fn load_config(contents: &str) -> Result<Config> {
+        let (_dir, path) = file(contents, 0o600);
+        Config::load(&path)
+    }
+
+    fn secrets_error(contents: &str) -> String {
+        let (_dir, path) = file(contents, 0o600);
+        format!("{:?}", Secrets::load(&path).err().unwrap())
+    }
+
+    fn paths(vars: &[(&str, &str)]) -> Result<Paths> {
+        Paths::from_lookup(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.into())
+        })
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/config.toml");
+        let config = Config::load(&path).unwrap();
+        assert!(config.discord.avatar_url.contains("{uuid}"));
+    }
+
+    #[test]
+    fn example_secrets_parse() {
+        let (_dir, path) = file(include_str!("../../examples/secrets.example.toml"), 0o600);
+        assert!(Secrets::load(&path).is_ok());
+    }
+
+    #[test]
+    fn slow_stop_defaults_to_five_minutes() {
+        let without = EXAMPLE.replace("slow_stop_minutes = 5\n", "");
+        assert_ne!(without, EXAMPLE);
+        assert_eq!(load_config(&without).unwrap().server.slow_stop_minutes, 5);
+    }
+
+    #[test]
+    fn empty_command_is_rejected() {
+        let mut config: toml::Table = toml::from_str(EXAMPLE).unwrap();
+        for section in ["server", "bluemap"] {
+            let original = config[section]["command"].clone();
+            config[section]["command"] = toml::Value::Array(Vec::new());
+            let error = load_config(&config.to_string()).unwrap_err();
+            assert!(format!("{error:#}").contains(&format!("{section}.command")));
+            config[section]["command"] = original;
+        }
+    }
+
+    #[test]
+    fn avatar_url_without_uuid_is_rejected() {
+        let error = load_config(&EXAMPLE.replace("{uuid}", "steve")).unwrap_err();
+        assert!(format!("{error:#}").contains("discord.avatar_url"));
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        for header in ["[server]", "[bluemap]", "[discord]"] {
+            let typo = EXAMPLE.replace(header, &format!("{header}\nslow_stop_minuts = 1"));
+            let error = load_config(&typo).unwrap_err();
+            assert!(format!("{error:#}").contains("slow_stop_minuts"));
+        }
+        let error = load_config(&format!("typo = 1\n{EXAMPLE}")).unwrap_err();
+        assert!(format!("{error:#}").contains("typo"));
+    }
+
+    #[test]
+    fn secrets_readable_by_others_are_rejected() {
+        for mode in [0o644, 0o640, 0o604] {
+            let (_dir, path) = file(SECRETS, mode);
+            let error = Secrets::load(&path).err().unwrap();
+            assert!(format!("{error:#}").contains(path.to_str().unwrap()));
+        }
+        for mode in [0o600, 0o400] {
+            let (_dir, path) = file(SECRETS, mode);
+            assert_eq!(Secrets::load(&path).unwrap().bot_token, "token");
+        }
+    }
+
+    #[test]
+    fn secrets_errors_do_not_echo_the_file() {
+        for contents in [
+            "bot_token = hunter2\n",
+            "bot_token = \"hunter2\nwebhook_url = \"x\"\n",
+            "bot_token = \"a\"\nwebhook_url = [\"hunter2\"]\n",
+            "bot_token = \"a\"\nwebhook_url = \"b\"\nhunter2 = \"c\"\n",
+            "bot_token = \"hunter2\"\n",
+        ] {
+            let error = secrets_error(contents);
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(error.contains("file.toml"), "{error}");
+        }
+    }
+
+    #[test]
+    fn secrets_errors_point_at_the_line() {
+        let error = secrets_error("bot_token = \"a\"\nwebhook_url = oops\n");
+        assert!(error.contains("line 2"), "{error}");
+    }
+
+    #[test]
+    fn paths_follow_xdg() {
+        let paths = paths(&[
+            ("HOME", "/home/u"),
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("XDG_RUNTIME_DIR", "/run/user/1"),
+        ])
+        .unwrap();
+        assert_eq!(
+            paths.config_file(),
+            Path::new("/cfg/activator-rail/config.toml")
+        );
+        assert_eq!(
+            paths.secrets_file(),
+            Path::new("/cfg/activator-rail/secrets.toml")
+        );
+        assert_eq!(
+            paths.bridge_socket(),
+            Path::new("/run/user/1/activator-rail/bridge.sock")
+        );
+        assert_eq!(
+            paths.control_socket(),
+            Path::new("/run/user/1/activator-rail/control.sock")
+        );
+    }
+
+    #[test]
+    fn config_dir_falls_back_to_home() {
+        for config_home in ["", "relative"] {
+            let paths = paths(&[
+                ("HOME", "/home/u"),
+                ("XDG_CONFIG_HOME", config_home),
+                ("XDG_RUNTIME_DIR", "/run/user/1"),
+            ])
+            .unwrap();
+            assert_eq!(
+                paths.config_dir,
+                Path::new("/home/u/.config/activator-rail")
+            );
+        }
+    }
+
+    #[test]
+    fn missing_runtime_dir_is_an_error() {
+        let error = paths(&[("HOME", "/home/u")]).unwrap_err();
+        assert!(error.to_string().contains("XDG_RUNTIME_DIR"));
+    }
+}
