@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use activator_rail::session::Session;
+use nix::pty::{Winsize, openpty};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep};
 
@@ -33,6 +35,16 @@ impl Tmux {
 
     fn path(&self, file: &str) -> PathBuf {
         self.dir.path().join(file)
+    }
+
+    fn run(&self, arguments: &[&str]) -> String {
+        let output = Command::new("tmux")
+            .args(["-L", &self.label])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
     }
 
     async fn spawn_script(&self, session: &Session, script: &str) {
@@ -200,6 +212,86 @@ async fn terminate_sends_sigterm() {
 
     wait_until_gone(&session).await;
     assert_eq!(wait_for_file(&tmux.path("signal")).await, "TERM\n");
+}
+
+#[tokio::test]
+async fn terminate_signals_the_spawned_process_whichever_window_is_active() {
+    let tmux = Tmux::new();
+    let session = tmux.session("minecraft");
+    let script = "trap 'echo TERM > signal; exit' TERM; : > ready; \
+                  while :; do sleep 0.05; done";
+    tmux.spawn_script(&session, script).await;
+    wait_for_file(&tmux.path("ready")).await;
+    tmux.run(&["new-window", "-t", "=minecraft:", "sleep 30"]);
+
+    session.terminate().await.unwrap();
+
+    assert_eq!(wait_for_file(&tmux.path("signal")).await, "TERM\n");
+}
+
+#[tokio::test]
+async fn attached_consoles_can_only_detach_and_scroll() {
+    let tmux = Tmux::new();
+    let session = tmux.session("minecraft");
+    tmux.spawn_script(&session, RUN_UNTIL_RELEASED).await;
+
+    let listing = tmux.run(&["list-keys", "-T", "prefix"]);
+    let mut bindings: Vec<String> = listing
+        .lines()
+        .map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let table = words.iter().position(|&word| word == "prefix").unwrap();
+            words[table + 1..].join(" ")
+        })
+        .collect();
+    bindings.sort();
+
+    assert_eq!(
+        bindings,
+        ["PPage copy-mode -u", "[ copy-mode", "d detach-client"]
+    );
+    // Mouse menus can split and kill panes, and some tmux versions enable the mouse.
+    assert_eq!(tmux.run(&["show-options", "-gv", "mouse"]), "off\n");
+}
+
+#[tokio::test]
+async fn attached_client_cannot_open_a_window() {
+    let tmux = Tmux::new();
+    let session = tmux.session("minecraft");
+    tmux.spawn_script(&session, RUN_UNTIL_RELEASED).await;
+
+    let size = Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = openpty(&size, None).unwrap();
+    let mut keyboard = File::from(pty.master);
+    let mut screen = keyboard.try_clone().unwrap();
+    std::thread::spawn(move || io::copy(&mut screen, &mut io::sink()));
+    let mut client = session
+        .attach_command()
+        .env("TERM", "xterm")
+        .stdin(pty.slave.try_clone().unwrap())
+        .stdout(pty.slave.try_clone().unwrap())
+        .stderr(pty.slave)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    while tmux.run(&["list-clients"]).is_empty() {
+        assert!(Instant::now() < deadline, "client did not attach");
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // Ctrl-b c, then Ctrl-b d: once detached, the first has been handled.
+    keyboard.write_all(b"\x02c\x02d").unwrap();
+    while client.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "client did not detach");
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(tmux.run(&["list-windows", "-a"]).lines().count(), 1);
 }
 
 #[tokio::test]

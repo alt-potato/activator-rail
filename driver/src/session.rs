@@ -10,6 +10,17 @@ use nix::unistd::Pid;
 pub const TMUX_LABEL: &str = "activator-rail";
 pub const SERVER_SESSION: &str = "minecraft";
 
+// An attached user must not be able to hide or destroy a session's process, so only
+// detaching and scrolling are bound. Mouse menus can do both, hence no mouse.
+#[rustfmt::skip]
+const CONSOLE_ONLY: &[&str] = &[
+    "unbind-key", "-a", "-T", "prefix", ";",
+    "bind-key", "d", "detach-client", ";",
+    "bind-key", "[", "copy-mode", ";",
+    "bind-key", "PPage", "copy-mode", "-u", ";",
+    "set-option", "-g", "mouse", "off", ";",
+];
+
 /// A named session on a dedicated tmux server, which outlives this process.
 pub struct Session {
     tmux_label: String,
@@ -53,6 +64,8 @@ impl Session {
 
         let output = self
             .tmux()
+            // Run in one invocation, ahead of the session, so nobody can attach first.
+            .args(CONSOLE_ONLY)
             .args(arguments.iter().map(|argument| literal(argument)))
             .output()
             .await
