@@ -37,20 +37,21 @@ impl Service {
 
     /// Absent only if both the process and its session are certain to be gone.
     pub async fn presence(&mut self) -> Result<Presence> {
-        let Some(process) = self.find().await? else {
+        if self.find().await?.is_none() {
             return Ok(Presence::Absent);
-        };
-        let is_running = process.is_running()?;
-        let has_session = self.session.exists().await?;
-        Ok(match (is_running, has_session) {
-            // Without its process, the session is about to close.
-            (_, true) => Presence::Running,
-            (true, false) => Presence::WithoutConsole,
-            (false, false) => {
-                self.process = None;
-                Presence::Absent
-            }
-        })
+        }
+        // Without its process, the session is about to close.
+        if self.session.exists().await? {
+            return Ok(Presence::Running);
+        }
+        // Checked last, as the session closes right after its process has exited.
+        if let Some(process) = &self.process
+            && process.is_running()?
+        {
+            return Ok(Presence::WithoutConsole);
+        }
+        self.process = None;
+        Ok(Presence::Absent)
     }
 
     pub async fn spawn(
@@ -90,5 +91,45 @@ impl Service {
             self.process = self.session.process().await?;
         }
         Ok(self.process.as_ref())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/common/mod.rs"]
+#[allow(dead_code)]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::sleep;
+
+    use super::common::{Tmux, command};
+    use super::*;
+
+    #[tokio::test]
+    async fn normal_exit_never_looks_like_a_lost_console() {
+        let tmux = Tmux::new();
+        let spawn = async |name, seconds| {
+            let mut service = Service::new(Session::new(&tmux.label, name));
+            let command = command(&["sleep", seconds]);
+            let spawned = service.spawn(tmux.dir.path(), &command, &[]).await;
+            assert!(spawned.is_ok());
+            service
+        };
+        // Otherwise tmux itself exits along with each session.
+        let _other = spawn("bluemap", "60").await;
+        for _ in 0..20 {
+            let mut service = spawn("minecraft", "0.05").await;
+            loop {
+                match service.presence().await.unwrap() {
+                    Presence::Running => {}
+                    Presence::WithoutConsole => panic!("the console counted as lost"),
+                    Presence::Absent => break,
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
     }
 }
