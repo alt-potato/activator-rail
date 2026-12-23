@@ -1,0 +1,232 @@
+# Activator Rail
+
+Runs a Forge 1.20.1 Minecraft server and a standalone BlueMap instance on a Linux host, and relays chat between the game and one Discord channel.
+
+It has two parts:
+
+- `activator-rail`, a driver that runs the server and BlueMap in tmux sessions and talks to Discord.
+- A server-side Forge mod that tells the driver what happens in game. Players do not need it.
+
+Restarting or updating the driver leaves the server running.
+The driver never kills a server, and does not restart one that crashed.
+
+## Requirements
+
+- Linux 5.3 or newer, with systemd. aarch64 is supported.
+- tmux 2.7 or newer.
+- System CA certificates.
+- To build the driver: Rust 1.89 or newer and a C compiler.
+- To build the mod: a JDK from 17 to 20.
+- A Forge 1.20.1 server, 47.1.0 or newer.
+- For the map: the BlueMap command-line version and the Java version it asks for (25 for BlueMap 5.31), nginx, PHP 7.4 or newer with PHP-FPM, and MariaDB, MySQL or PostgreSQL.
+
+## Build
+
+The driver:
+
+```sh
+cd driver
+cargo build --release
+```
+
+The mod, with the path to your JDK:
+
+```sh
+cd bridge-mod
+JAVA_HOME=/path/to/jdk-17 ./gradlew build
+```
+
+The mod does not have to be built on the server.
+
+## Install
+
+```sh
+install -Dm755 driver/target/release/activator-rail ~/.local/bin/activator-rail
+cp bridge-mod/build/libs/activator-rail-bridge-*.jar /path/to/server/mods/
+
+mkdir -p ~/.config/activator-rail ~/.config/systemd/user
+cp examples/config.toml ~/.config/activator-rail/config.toml
+cp examples/secrets.example.toml ~/.config/activator-rail/secrets.toml
+chmod 600 ~/.config/activator-rail/secrets.toml
+cp examples/systemd/* ~/.config/systemd/user/
+```
+
+The mod goes only in the server's `mods` folder, not in the modpack that players install.
+It does nothing when the server is started without the driver.
+
+Edit both files in `~/.config/activator-rail/` (see below), then start the driver:
+
+```sh
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now activator-rail.service activator-rail-restart.timer
+```
+
+Lingering keeps your user services running while you are logged out, and starts them at boot.
+The commands below assume `~/.local/bin` is on your `PATH`.
+
+## Configure
+
+`config.toml` is read when the driver starts, so restart the driver after changing it.
+Use absolute paths; `~` and variables are not expanded.
+
+| Setting | Meaning |
+|---|---|
+| `server.directory` | the server's folder |
+| `server.command` | the command that starts the server, one argument per item |
+| `server.slow_stop_minutes` | how long a stop may take before Discord is warned (default 5) |
+| `bluemap.directory` | the folder BlueMap runs in |
+| `bluemap.command` | the command that starts BlueMap |
+| `bluemap.health_url` | a map URL that `status` requests |
+| `discord.channel_id` | the channel to relay |
+| `discord.avatar_url` | avatar for player messages; `{uuid}` is replaced with the player's UUID |
+
+### The server command
+
+`server.command` must be Java itself, or a script that ends by `exec`ing Java.
+Forge's `run.sh` does not use `exec`, so do not use it: the driver could not signal the server, and could not tell when it has exited.
+Write out what `run.sh` does instead. For Forge 47.4.32:
+
+```toml
+command = [
+    "/usr/lib/jvm/graalvm-25/bin/java",
+    "@user_jvm_args.txt",
+    "@libraries/net/minecraftforge/forge/1.20.1-47.4.32/unix_args.txt",
+    "nogui",
+]
+```
+
+Memory and other JVM options go in `user_jvm_args.txt`.
+The same rule applies to `bluemap.command`.
+
+## Discord
+
+1. In the channel's settings, under Integrations, create a webhook. Copy its URL into `webhook_url` in `secrets.toml`.
+2. In the [Discord developer portal](https://discord.com/developers/applications), create an application. On its Bot page, copy the token into `bot_token`.
+3. On the same page, enable the **Message Content Intent**.
+4. Under OAuth2, generate an invite URL with the `bot` scope and the View Channels permission, and use it to add the bot to your server. The bot must be able to see the channel.
+5. Enable Developer Mode (User Settings, Advanced), right-click the channel, copy its ID into `discord.channel_id`.
+
+The webhook posts to Discord and the bot reads from it, so both must use the same channel.
+Messages from bots and webhooks are not shown in game.
+
+Player chat, `say`, unexpected stops and slow stops notify.
+Joins, leaves, deaths, advancements, other server state changes and `say-silent` are posted as silent messages.
+
+## BlueMap
+
+nginx, PHP and the database run as ordinary system services; the driver only runs BlueMap.
+BlueMap's wiki covers [installation](https://bluemap.bluecolored.de/wiki/getting-started/Installation.html), [SQL storage](https://bluemap.bluecolored.de/wiki/customization/Storages.html) and [serving it with nginx](https://bluemap.bluecolored.de/wiki/webserver/ExternalWebserversSQL.html).
+
+1. Create a database and a database user for BlueMap.
+2. Put the BlueMap command-line jar in `bluemap.directory`, named as in `bluemap.command`, and run it there once with no options. It writes its configuration to `config/`.
+3. In `config/core.conf`, read and accept the download (`accept-download`).
+4. In `config/webapp.conf`, set `webroot` to a folder that nginx can read, such as `/srv/bluemap/web`, and that your user can write to.
+5. BlueMap does not include a database driver. Download one (for MariaDB, Connector/J) into `bluemap.directory`. In `config/storages/sql.conf`, set `driver-jar`, `driver-class`, `connection-url` and the user and password.
+6. In each file in `config/maps/`, set `world` to the server's world folder and `storage` to `"sql"`.
+7. Run `activator-rail msg bluemap-start`. It creates the web app and starts rendering.
+8. In the webroot, set the database settings at the top of `sql.php`.
+9. Copy `examples/nginx/bluemap.conf` to `/etc/nginx/conf.d/`, adjust it, check it with `nginx -t` and reload nginx. Open the port in the host's firewall and in the cloud provider's rules.
+
+`sql.conf` and `sql.php` contain the database password.
+Make `sql.conf` readable only by you, and `sql.php` only by you and the PHP-FPM user.
+
+Modded blocks need the two options in the example command: `-n` with the folder that holds the mod jars, and `-v` with the Minecraft version.
+If blocks were already rendered without their textures, run BlueMap once by hand with `-f` added to render everything again.
+
+For `health_url`, use a map file that comes from the database, such as `http://localhost/maps/overworld/settings.json`.
+It loads only when nginx, PHP and the database all work.
+
+## Commands
+
+```
+$ activator-rail msg --help
+Send a command to the daemon and print its reply
+
+Usage: activator-rail msg <command>
+
+Commands:
+  status                    Show the state of the server and everything around it
+  server-start              Start the server
+  server-stop               Stop the server
+  server-restart            Restart the server
+  server-restart-if-empty   Restart the server unless players are online
+  server-command <command>  Run a console command and print its output
+  say <text>                Post to the game and Discord
+  say-silent <text>         The same, without a Discord notification
+  bluemap-start             Start BlueMap
+  bluemap-stop              Stop BlueMap
+```
+
+Start, stop and restart return once the request is accepted; `status` shows progress.
+The server counts as `running` once the mod reports that it is ready.
+
+The driver does not start Minecraft or BlueMap by itself, including after a reboot.
+Use `server-start` and `bluemap-start`.
+
+**Stop the server, and wait for `status` to show `stopped`, before shutting down or rebooting the host.**
+The driver does not stop it for you, and the system may kill it in the middle of a save.
+
+## Console
+
+```sh
+activator-rail attach
+```
+
+| Keys | Effect |
+|---|---|
+| `Ctrl-b d` | detach, leaving the server running |
+| `Ctrl-b [` or `Ctrl-b PageUp` | scroll back; `q` returns |
+
+All other tmux shortcuts are disabled on purpose, as is the mouse.
+Other keys go to the server, so `Ctrl-c` shuts it down.
+
+BlueMap's console is at `tmux -L activator-rail attach -t bluemap`.
+
+## Daily restart
+
+`activator-rail-restart.timer` runs `server-restart-if-empty` at 05:00, in the host's time zone.
+To change the time, edit `~/.config/systemd/user/activator-rail-restart.timer` and run `systemctl --user daemon-reload`.
+
+If players are online, that day's restart is skipped.
+A run missed while the host was off is not made up.
+If the server is stopped or the mod is not connected, nothing is restarted and `activator-rail-restart.service` is marked as failed.
+
+## Updating the driver
+
+```sh
+install -Dm755 driver/target/release/activator-rail ~/.local/bin/activator-rail
+systemctl --user restart activator-rail
+```
+
+The server and BlueMap keep running.
+A new mod jar takes effect when the server restarts.
+
+## Troubleshooting
+
+The driver's log: `journalctl --user -u activator-rail`.
+
+**`error: the daemon is not running`.**
+Check `systemctl --user status activator-rail` and the log.
+A mistake in `config.toml`, or a `secrets.toml` that other users can read, stops the driver from starting.
+
+**The server stops right after `server-start`.**
+The console closes when Java exits, so run the command from `server.command` by hand in the server's folder, or read `logs/latest.log`.
+
+**The server stays `starting`.**
+Attach and see whether it is still loading. If it has finished, check that the mod is in `mods` and that `status` shows `bridge: connected`.
+
+**`bridge: refused, the mod speaks protocol ...`.**
+The driver and the mod are from different versions. Build and install both.
+
+**A stop takes too long.**
+The driver warns in Discord and keeps waiting. Attach and look at the console.
+If the server is truly hung, ending the process is up to you.
+
+**`server: running, but its console is gone`.**
+The tmux session ended but Java is still running. `server-stop` still works, and the next start has a console again.
+If the driver was restarted as well, it cannot see that process: use `activator-rail msg server-command stop`.
+
+**`discord: not connected`, or Discord messages do not appear in game.**
+Check the token, the channel ID and the Message Content Intent.
+If the log says Discord refused the connection, fix the cause and restart the driver.

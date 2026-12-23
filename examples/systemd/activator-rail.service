@@ -1,0 +1,14 @@
+[Unit]
+Description=Activator Rail Minecraft server driver
+# A user unit cannot wait for the system's network targets. The user manager
+# itself starts after the network, and the driver keeps retrying Discord.
+
+[Service]
+ExecStart=%h/.local/bin/activator-rail daemon
+Restart=on-failure
+RestartSec=10
+# Stop only the driver, so that Minecraft and BlueMap keep running in tmux.
+KillMode=process
+
+[Install]
+WantedBy=default.target

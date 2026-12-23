@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart the Minecraft server if nobody is online
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/activator-rail msg server-restart-if-empty

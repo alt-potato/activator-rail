@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Minecraft server restart
+
+[Timer]
+# In the host's time zone.
+OnCalendar=*-*-* 05:00:00
+# A run missed while the host was off is not made up at boot.
+Persistent=false
+
+[Install]
+WantedBy=timers.target
