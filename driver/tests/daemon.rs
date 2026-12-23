@@ -705,6 +705,41 @@ async fn second_bluemap_is_refused_while_the_first_outlives_its_session() {
 }
 
 #[tokio::test]
+async fn processes_without_a_session_are_found_again_after_a_daemon_restart() {
+    let world = World::new().await;
+    world.server_is_immune();
+    let daemon = world.daemon();
+    drop(world.started().await);
+    world.ok("bluemap-start").await;
+    let bluemap_log = world.tmux.path("bluemap-log");
+    wait_for_file(&bluemap_log).await;
+    daemon.stop().await;
+    world.tmux(&["kill-server"]);
+
+    let _daemon = world.daemon();
+    world
+        .status_becomes("bluemap:", "running, but its console is gone")
+        .await;
+    world
+        .status_becomes("server:", "starting, but its console is gone")
+        .await;
+    assert_eq!(
+        world.error("bluemap-start").await,
+        "BlueMap is already running"
+    );
+    assert_eq!(
+        world.error("server-start").await,
+        "server is already starting"
+    );
+
+    world.ok("bluemap-stop").await;
+    world.status_becomes("bluemap:", "stopped").await;
+    world.ok("server-stop-and-wait").await;
+    assert_eq!(world.server_log(), ["started", "terminated"]);
+    assert_eq!(wait_for_file(&bluemap_log).await, "started\n");
+}
+
+#[tokio::test]
 async fn hung_tmux_delays_neither_status_nor_shutdown() {
     let world = World::new().await;
     let daemon = world.daemon();

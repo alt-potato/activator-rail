@@ -134,8 +134,10 @@ impl Daemon {
         let (forward, events) = mpsc::channel(CHANNEL_CAPACITY);
         let bridge = Bridge::listen(&bridge_socket, forward)?;
         let (control_file, control) = socket::listen(&paths.control_socket())?;
-        let service =
-            |name| Service::new(Session::new(tmux_label, name).with_limit(timing.tmux_limit));
+        let service = |name| {
+            let session = Session::new(tmux_label, name).with_limit(timing.tmux_limit);
+            Service::new(session, paths.runtime_dir.join(format!("{name}.process")))
+        };
         Ok(Daemon {
             control_file,
             control,

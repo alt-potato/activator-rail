@@ -263,7 +263,6 @@ If the server is truly hung, ending the process is up to you.
 
 **`server: running, but its console is gone`.**
 The tmux session ended but Java is still running. `server-stop` still works, and the next start has a console again.
-If the driver was restarted as well, it cannot see that process: use `activator-rail msg server-command stop`.
 
 **`discord: not connected`, or Discord messages do not appear in game.**
 Check the token, the channel ID and the Message Content Intent.
