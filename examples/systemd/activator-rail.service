@@ -9,6 +9,9 @@ Restart=on-failure
 RestartSec=10
 # Stop only the driver, so that Minecraft and BlueMap keep running in tmux.
 KillMode=process
+# They count as part of this unit. Without this, running out of memory in one of
+# them would stop the driver too, and the crash would go unreported.
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target
