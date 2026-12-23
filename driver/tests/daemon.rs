@@ -827,6 +827,28 @@ async fn stop_sends_sigterm_once_if_the_mod_stays_away() {
 }
 
 #[tokio::test]
+async fn restart_continues_if_the_process_lingers_after_the_mod_has_left() {
+    let mut world = World::new().await;
+    world.reconnect_limit = Duration::from_millis(300);
+    let _daemon = world.daemon();
+    let mut server = world.started().await;
+    world.ok("server-restart").await;
+    assert_eq!(server.receive().await, json!({"type": "stop"}));
+    drop(server);
+    world
+        .server_log_becomes(&["started", "terminated", "started"])
+        .await;
+    let _server = world.connect_mod().await;
+    world.status_becomes("server:", "running").await;
+    world
+        .posts_become(&[
+            ("Server is restarting", SILENT),
+            ("Server is online", SILENT),
+        ])
+        .await;
+}
+
+#[tokio::test]
 async fn slow_stop_is_reported_once_and_never_killed() {
     let mut world = World::new().await;
     world.slow_stop_minutes = 0;

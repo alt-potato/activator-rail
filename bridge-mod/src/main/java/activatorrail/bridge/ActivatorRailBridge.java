@@ -41,6 +41,11 @@ public final class ActivatorRailBridge {
         client.send(message);
     }
 
+    /** Disconnects from the driver for good, once what is queued has been sent. */
+    void close() {
+        client.close();
+    }
+
     boolean isReady() {
         return ready;
     }

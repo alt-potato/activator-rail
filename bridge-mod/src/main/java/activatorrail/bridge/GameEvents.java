@@ -43,10 +43,14 @@ public final class GameEvents {
         actions.refuseRequests();
     }
 
-    /** Also reached after a crash, unlike {@link ServerStoppingEvent}. */
+    /**
+     * Posted once the world is saved, also after a crash. If another mod's thread keeps the process alive after
+     * this, the driver ends it only if the bridge is disconnected.
+     */
     @SubscribeEvent
     public void onServerStopped(ServerStoppedEvent event) {
         actions.refuseRequests();
+        bridge.close();
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)

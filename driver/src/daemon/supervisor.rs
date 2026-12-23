@@ -206,7 +206,8 @@ impl<'a> Supervisor<'a> {
             stop.disconnected_since = None;
         } else {
             let since = stop.disconnected_since.get_or_insert_with(Instant::now);
-            // The stop may have been lost with the connection.
+            // The stop may have been lost with the connection, or the server has saved
+            // but its process does not end.
             if since.elapsed() >= self.timing.reconnect_limit {
                 self.terminate().await;
             }

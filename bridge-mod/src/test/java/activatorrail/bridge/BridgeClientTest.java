@@ -1,6 +1,7 @@
 package activatorrail.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -18,7 +19,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -166,6 +169,44 @@ class BridgeClientTest {
     }
 
     @Test
+    void closeDeliversWhatIsQueuedThenDoesNotReconnect() throws Exception {
+        try (Driver driver = new Driver(socket)) {
+            client.start();
+            try (Connection connection = driver.accept()) {
+                assertEquals(HELLO, connection.readLine());
+                JsonObject large = Messages.death("x".repeat(100_000));
+                for (int i = 0; i < 50; i++) {
+                    client.send(large);
+                }
+                client.send(Messages.stopRequested());
+                CompletableFuture<List<String>> lines = CompletableFuture.supplyAsync(connection::remainingLines);
+                client.close();
+                client.send(Messages.join("Late"));
+
+                assertEquals(51, lines.get().size());
+                assertEquals(Messages.stopRequested().toString(), lines.get().get(50));
+            }
+            assertFalse(driver.isContactedWithin(Duration.ofSeconds(3)));
+        }
+    }
+
+    @Test
+    void closeGivesUpOnADriverThatStopsReading() throws Exception {
+        try (Driver driver = new Driver(socket)) {
+            client.start();
+            try (Connection connection = driver.accept()) {
+                assertEquals(HELLO, connection.readLine());
+                JsonObject large = Messages.death("x".repeat(100_000));
+                for (int i = 0; i < 1000; i++) {
+                    client.send(large);
+                }
+                assertTimeoutPreemptively(Duration.ofSeconds(2), client::close);
+            }
+            assertFalse(driver.isContactedWithin(Duration.ofSeconds(3)));
+        }
+    }
+
+    @Test
     void threadsNeverKeepTheProcessAlive() throws IOException {
         try (Driver driver = new Driver(socket)) {
             client.start();
@@ -198,6 +239,17 @@ class BridgeClientTest {
             return new Connection(listener.accept());
         }
 
+        boolean isContactedWithin(Duration limit) throws IOException, InterruptedException {
+            listener.configureBlocking(false);
+            Thread.sleep(limit.toMillis());
+            SocketChannel channel = listener.accept();
+            if (channel == null) {
+                return false;
+            }
+            channel.close();
+            return true;
+        }
+
         @Override
         public void close() throws IOException {
             listener.close();
@@ -216,6 +268,10 @@ class BridgeClientTest {
 
         String readLine() throws IOException {
             return reader.readLine();
+        }
+
+        List<String> remainingLines() {
+            return reader.lines().toList();
         }
 
         void write(String text) throws IOException {

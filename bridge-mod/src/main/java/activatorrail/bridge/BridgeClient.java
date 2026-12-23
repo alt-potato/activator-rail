@@ -22,7 +22,10 @@ import org.slf4j.LoggerFactory;
 final class BridgeClient implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(BridgeClient.class);
     private static final long RETRY_MILLIS = 2000;
+    private static final long CLOSE_STEP_MILLIS = 500;
     private static final int QUEUE_CAPACITY = 256;
+    /** Queued behind the last message to send. */
+    private static final JsonObject END = new JsonObject();
 
     private final Path socket;
     private final Supplier<JsonObject> hello;
@@ -30,6 +33,7 @@ final class BridgeClient implements AutoCloseable {
     private final Thread connecting = daemonThread("Activator Rail bridge", this::keepConnected);
     /** The queue of the current connection, or null while disconnected. */
     private volatile BlockingQueue<JsonObject> outgoing;
+    private volatile boolean closing;
     private boolean connectionLogged;
 
     /** Calls {@code hello} for each connection and {@code onMessage} for each message, both off the calling thread. */
@@ -52,14 +56,24 @@ final class BridgeClient implements AutoCloseable {
         }
     }
 
+    /** Disconnects for good, after waiting up to a second for queued messages to be written. */
     @Override
     public void close() {
+        closing = true;
+        BlockingQueue<JsonObject> queue = outgoing;
+        try {
+            if (queue != null && queue.offer(END, CLOSE_STEP_MILLIS, TimeUnit.MILLISECONDS)) {
+                connecting.join(CLOSE_STEP_MILLIS);
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        }
         connecting.interrupt();
     }
 
     private void keepConnected() {
         try {
-            while (true) {
+            while (!closing) {
                 try (SocketChannel channel = SocketChannel.open(UnixDomainSocketAddress.of(socket))) {
                     serve(channel);
                 } catch (IOException exception) {
@@ -69,10 +83,12 @@ final class BridgeClient implements AutoCloseable {
                     LOGGER.info("Disconnected from the driver");
                     connectionLogged = false;
                 }
-                Thread.sleep(RETRY_MILLIS);
+                if (!closing) {
+                    Thread.sleep(RETRY_MILLIS);
+                }
             }
         } catch (InterruptedException closed) {
-            LOGGER.debug("Closed the connection to the driver");
+            LOGGER.debug("Interrupted while closing the connection to the driver");
         }
     }
 
@@ -110,6 +126,9 @@ final class BridgeClient implements AutoCloseable {
         try (channel) {
             while (true) {
                 JsonObject message = queue.poll(RETRY_MILLIS, TimeUnit.MILLISECONDS);
+                if (message == END) {
+                    return;
+                }
                 if (message != null) {
                     write(channel, message);
                 }
