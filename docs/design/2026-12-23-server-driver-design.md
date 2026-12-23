@@ -35,7 +35,7 @@ It replaces a pair of shell scripts and an in-game Discord mod, which fail in th
 ## Anti-goals
 
 - Updating or crashing the driver must never take the Minecraft server down.
-- A save must never be interrupted by an automatic kill.
+- A save must never be interrupted by an automatic kill. The one exception is a host that is shutting down and has waited as long as it can.
 - Credentials must never be committed or logged.
 
 ## Approaches considered
@@ -96,6 +96,12 @@ The daemon does not start Minecraft when the daemon itself starts. **(call)** Th
 A systemd timer runs `activator-rail msg server-restart-if-empty` once a day. **(call)** This needs no scheduler in the driver.
 
 If players are online, the restart is skipped until the next day and a short in-game message says so. If the mod is not connected, the player count is unknown, so the restart is skipped and the command returns an error.
+
+### Host shutdown
+
+A separate systemd user unit stops BlueMap, then runs `server-stop-and-wait`, when the host shuts down or reboots. It is ordered to stop before the driver, but does not depend on it, so restarting the driver leaves Minecraft running. It waits up to 10 minutes, for which the user manager's own stop timeout has to be raised.
+
+Power loss and forced stops are not covered, because nothing announces them inside the host.
 
 ## Bridge mod
 
@@ -163,13 +169,14 @@ The style follows Noctalia: plain-text replies, errors that start with `error:` 
 |---|---|
 | `status` | server state, players, bridge, Discord, BlueMap and map URL |
 | `server-start`, `server-stop`, `server-restart` | control the server |
+| `server-stop-and-wait` | stop the server if it is running, and return once it has exited |
 | `server-restart-if-empty` | restart only when nobody is online |
 | `server-command <command>` | run a console command and print its output |
 | `say <text>` | post to both the game and Discord, notifying |
 | `say-silent <text>` | the same, without a Discord notification |
 | `bluemap-start`, `bluemap-stop` | control BlueMap |
 
-Lifecycle commands return once the request is accepted. `status` shows progress. A command that conflicts with the current state returns an error.
+Other lifecycle commands return once the request is accepted. `status` shows progress. A command that conflicts with the current state returns an error.
 
 Both sockets live in `$XDG_RUNTIME_DIR/activator-rail/`, accessible only to the owning user.
 

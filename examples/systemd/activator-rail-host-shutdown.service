@@ -1,0 +1,16 @@
+[Unit]
+Description=Stop Minecraft and BlueMap before the host shuts down
+# Stopped before the driver, which it needs. There is deliberately no dependency
+# on the driver, as restarting that must not stop Minecraft.
+After=activator-rail.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The dash ignores the error if BlueMap is not running.
+ExecStop=-%h/.local/bin/activator-rail msg bluemap-stop
+ExecStop=%h/.local/bin/activator-rail msg server-stop-and-wait
+TimeoutStopSec=10min
+
+[Install]
+WantedBy=default.target

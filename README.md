@@ -58,7 +58,15 @@ Edit both files in `~/.config/activator-rail/` (see below), then start the drive
 ```sh
 loginctl enable-linger "$USER"
 systemctl --user daemon-reload
-systemctl --user enable --now activator-rail.service activator-rail-restart.timer
+systemctl --user enable --now activator-rail.service activator-rail-restart.timer activator-rail-host-shutdown.service
+```
+
+Then give your services time to save the world when the host shuts down; the system's default is two minutes:
+
+```sh
+sudo mkdir -p "/etc/systemd/system/user@$(id -u).service.d"
+printf '[Service]\nTimeoutStopSec=11min\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/activator-rail.conf"
+sudo systemctl daemon-reload
 ```
 
 Lingering keeps your user services running while you are logged out, and starts them at boot.
@@ -160,6 +168,7 @@ Commands:
   status                    Show the state of the server and everything around it
   server-start              Start the server
   server-stop               Stop the server
+  server-stop-and-wait      Stop the server if it is running, and wait until it has exited
   server-restart            Restart the server
   server-restart-if-empty   Restart the server unless players are online
   server-command <command>  Run a console command and print its output
@@ -169,14 +178,12 @@ Commands:
   bluemap-stop              Stop BlueMap
 ```
 
-Start, stop and restart return once the request is accepted; `status` shows progress.
+`server-start`, `server-stop` and `server-restart` return once the request is accepted; `status` shows progress.
 The server counts as `running` once the mod reports that it is ready.
 
 The driver does not start Minecraft or BlueMap by itself, including after a reboot.
 Use `server-start` and `bluemap-start`.
 
-**Stop the server, and wait for `status` to show `stopped`, before shutting down or rebooting the host.**
-The driver does not stop it for you, and the system may kill it in the middle of a save.
 `bridge: connected` means a server is still up or saving, even beside `server: stopped`; stop it with `server-command stop`.
 
 ## Console
@@ -203,6 +210,18 @@ To change the time, edit `~/.config/systemd/user/activator-rail-restart.timer` a
 If players are online, that day's restart is skipped.
 A run missed while the host was off is not made up.
 If the server is stopped or the mod is not connected, nothing is restarted and `activator-rail-restart.service` is marked as failed.
+
+## Shutting down the host
+
+`activator-rail-host-shutdown.service` stops BlueMap and Minecraft when the host shuts down or reboots normally, and waits up to 10 minutes for the server to exit.
+After that, the system ends whatever is left, even in the middle of a save.
+If your server needs longer, raise `TimeoutStopSec` in that unit, and in the `user@` setting from the installation to a little more.
+
+It needs the driver to be running.
+It cannot help if the host loses power or is stopped by force, so keep backups.
+Oracle Cloud waits up to 15 minutes after a graceful stop or reboot from its console before it cuts the power.
+
+Stopping this unit by hand also stops Minecraft and BlueMap.
 
 ## Updating the driver
 
