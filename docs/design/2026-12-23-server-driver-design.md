@@ -77,6 +77,8 @@ It runs as a systemd user service with lingering enabled. The unit uses `KillMod
 
 Minecraft and BlueMap each run in a named session on a dedicated tmux server (`tmux -L activator-rail`). On startup the driver adopts any session that already exists.
 
+A process can outlive its session, for example when tmux is killed while Java is saving. The driver watches the process itself, so such a server still counts as running, and no second one is started beside it. A driver that starts later cannot know of that process, so it refuses to start a server while a bridge mod is connected.
+
 ### Server lifecycle
 
 States: `stopped`, `starting`, `running`, `stopping`.
