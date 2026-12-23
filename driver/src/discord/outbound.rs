@@ -2,11 +2,11 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
-use reqwest::{Client, StatusCode, redirect};
+use reqwest::{Client, ClientBuilder, StatusCode, redirect};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
-use tracing::warn;
+use tracing::{error, warn};
 
 use super::payload;
 use crate::notice::Notice;
@@ -15,7 +15,8 @@ const CAPACITY: usize = 200;
 
 /// Posts notices to a webhook in order, from a task of its own.
 pub struct Outbound {
-    queue: watch::Sender<Queue>,
+    /// Absent if no HTTP client could be built, and then nothing is sent.
+    queue: Option<watch::Sender<Queue>>,
     avatar_template: String,
 }
 
@@ -61,14 +62,33 @@ impl Outbound {
     }
 
     fn with_timing(webhook_url: String, avatar_template: String, timing: Timing) -> Outbound {
-        let client = Client::builder()
+        Outbound::with_client(Client::builder(), webhook_url, avatar_template, timing)
+    }
+
+    fn with_client(
+        client: ClientBuilder,
+        webhook_url: String,
+        avatar_template: String,
+        timing: Timing,
+    ) -> Outbound {
+        let client = client
             .timeout(timing.request_timeout)
             // A redirect would turn the POST into a GET and pass the URL on.
             .redirect(redirect::Policy::none())
-            .build()
-            .expect("the HTTP client has a fixed, valid configuration");
-        let queue = watch::Sender::new(Queue::default());
-        tokio::spawn(send_queued(queue.clone(), client, webhook_url, timing));
+            .build();
+        // Building loads the system's CA certificates, so it can fail on a broken host.
+        let queue = match client {
+            Ok(client) => {
+                let queue = watch::Sender::new(Queue::default());
+                tokio::spawn(send_queued(queue.clone(), client, webhook_url, timing));
+                Some(queue)
+            }
+            Err(error) => {
+                let error = anyhow::Error::new(error.without_url());
+                error!("cannot set up Discord, nothing will be sent: {error:#}");
+                None
+            }
+        };
         Outbound {
             queue,
             avatar_template,
@@ -77,8 +97,11 @@ impl Outbound {
 
     /// Queues `notice`, dropping the oldest waiting message if the queue is full.
     pub fn post(&self, notice: Notice) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
         let message = payload(&notice, &self.avatar_template);
-        self.queue.send_modify(|queue| {
+        queue.send_modify(|queue| {
             if queue.waiting.len() == CAPACITY {
                 queue.waiting.pop_front();
                 warn!("Discord queue is full, dropped the oldest message");
@@ -89,7 +112,10 @@ impl Outbound {
 
     /// Waits until everything queued is sent or dropped, for at most `deadline`.
     pub async fn flush(&self, deadline: Duration) {
-        let mut queue = self.queue.subscribe();
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        let mut queue = queue.subscribe();
         // Running out of time is an expected outcome, so there is nothing to report.
         let _ = timeout(deadline, queue.wait_for(Queue::is_idle)).await;
     }
@@ -401,6 +427,28 @@ mod tests {
         let started = Instant::now();
         outbound.flush(PATIENT).await;
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn without_an_http_client_messages_are_dropped() {
+        capture_log();
+        let server = MockServer::start().await;
+        // An unusable header value makes building fail, as missing CA certificates do.
+        let outbound = Outbound::with_client(
+            Client::builder().user_agent("\n"),
+            url(&server),
+            AVATARS.into(),
+            quick(),
+        );
+        outbound.post(say("one"));
+        outbound.post(say("two"));
+        let started = Instant::now();
+        outbound.flush(PATIENT).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(received(&server).await.is_empty());
+        let log = log();
+        assert_eq!(log.matches("cannot set up Discord").count(), 1, "{log}");
+        assert!(!log.contains(TOKEN), "{log}");
     }
 
     #[tokio::test]
