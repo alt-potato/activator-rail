@@ -1,16 +1,26 @@
+use std::future::{Future as _, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
+use std::time::Duration;
+
 use anyhow::Context as _;
 use tokio::sync::{mpsc, watch};
+use tokio::time::sleep;
 use tokio_websockets::Connector;
 use tracing::{error, info, warn};
 use twilight_gateway::error::ReceiveMessageErrorType;
 use twilight_gateway::{
-    CloseFrame, Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _,
+    CloseFrame, Config, ConfigBuilder, Event, EventTypeFlags, Intents, Shard, ShardId, ShardState,
+    StreamExt as _,
 };
 use twilight_model::channel::Message;
 use twilight_model::channel::message::{Mention, MessageType};
 use twilight_model::gateway::CloseCode;
 
 const TEXT_LIMIT: usize = 512;
+// A connection attempt takes a handful. One that takes more is taken to be a
+// series of connections, each lost before the shard could be seen connected.
+const CONNECT_POLL_LIMIT: u32 = 64;
 
 /// A Discord message, ready to show in game.
 #[derive(Debug, PartialEq, Eq)]
@@ -119,7 +129,7 @@ fn clean(text: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Receives the channel's messages until Discord closes the gateway for good.
+/// Receives the channel's messages until Discord refuses the connection.
 /// `connected` tells whether messages are arriving at the moment.
 pub async fn run(
     token: String,
@@ -127,47 +137,154 @@ pub async fn run(
     messages: mpsc::Sender<GameMessage>,
     connected: watch::Sender<bool>,
 ) {
-    let shard = match new_shard(token) {
-        Ok(shard) => shard,
+    let config = match new_config(token) {
+        Ok(config) => config,
         Err(error) => {
             error!("cannot set up Discord, nothing will be received: {error:#}");
             connected.send_replace(false);
             return;
         }
     };
-    receive(shard, channel_id, messages, connected).await;
+    receive(config, Delays::default(), channel_id, messages, connected).await;
 }
 
+/// How long to wait before reconnecting.
+#[derive(Clone, Copy)]
+struct Delays {
+    first: Duration,
+    max: Duration,
+}
+
+impl Default for Delays {
+    fn default() -> Delays {
+        Delays {
+            first: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+        }
+    }
+}
+
+impl Delays {
+    fn after(&self, delay: Duration) -> Duration {
+        (delay * 2).min(self.max)
+    }
+}
+
+/// Keeps a shard connected until Discord refuses it.
+///
+/// A shard reconnects at once after losing a connection, over and over if it
+/// keeps losing them. So each one is used for a single connection, and the next
+/// takes over its session after a delay.
 async fn receive(
-    mut shard: Shard,
+    config: Config,
+    delays: Delays,
     channel_id: u64,
     messages: mpsc::Sender<GameMessage>,
     connected: watch::Sender<bool>,
 ) {
+    let mut delay = delays.first;
+    let mut resumed = config.clone();
+    loop {
+        let mut shard = Shard::with_config(ShardId::ONE, resumed);
+        let end = follow(&mut shard, channel_id, &messages, &connected).await;
+        connected.send_replace(false);
+        let (cause, was_ready) = match end {
+            End::Refused(cause) => {
+                error!("Discord refused the connection, nothing will be received: {cause}");
+                return;
+            }
+            End::Lost { cause, was_ready } => (cause, was_ready),
+        };
+        if was_ready {
+            delay = delays.first;
+        }
+        resumed = resuming(&config, &shard);
+        drop(shard);
+        warn!("lost the connection to Discord, trying again in {delay:?}: {cause}");
+        sleep(delay).await;
+        delay = delays.after(delay);
+    }
+}
+
+/// `config`, changed to resume the session `shard` is in, if it is in one.
+fn resuming(config: &Config, shard: &Shard) -> Config {
+    let mut builder = ConfigBuilder::from(config.clone());
+    if let Some(session) = shard.session() {
+        builder = builder.session(session.clone());
+        if let Some(url) = shard.resume_url() {
+            builder = builder.resume_url(url.to_owned());
+        }
+    }
+    builder.build()
+}
+
+/// How a shard's connection ended.
+enum End {
+    Lost { cause: String, was_ready: bool },
+    Refused(String),
+}
+
+/// Handles the shard's events for as long as its first connection lasts.
+async fn follow(
+    shard: &mut Shard,
+    channel_id: u64,
+    messages: &mpsc::Sender<GameMessage>,
+    connected: &watch::Sender<bool>,
+) -> End {
     let wanted = EventTypeFlags::READY | EventTypeFlags::RESUMED | EventTypeFlags::MESSAGE_CREATE;
-    while let Some(item) = shard.next_event(wanted).await {
+    // A shard is disconnected both before its connection and after losing it.
+    let mut reached = false;
+    let mut polls = 0;
+    let mut was_ready = false;
+    loop {
+        // Without a close frame, the shard starts over without yielding anything.
+        let item = poll_fn(|context| {
+            let polled = Pin::new(&mut shard.next_event(wanted)).poll(context);
+            let disconnected = matches!(shard.state(), ShardState::Disconnected { .. });
+            reached |= !disconnected;
+            if polled.is_pending() {
+                polls += 1;
+                if disconnected && (reached || polls > CONNECT_POLL_LIMIT) {
+                    return Poll::Ready(None);
+                }
+            }
+            polled.map(Some)
+        })
+        .await;
+        let lost = |cause: String| End::Lost { cause, was_ready };
         match item {
-            Ok(event) => handle(event, channel_id, &messages, &connected),
+            None => return lost("the connection ended".into()),
+            Some(None) => return End::Refused("the gateway is closed".into()),
+            Some(Some(Ok(Event::GatewayClose(frame)))) => {
+                let cause = describe(frame);
+                return if shard.state() == ShardState::FatallyClosed {
+                    End::Refused(cause)
+                } else {
+                    lost(cause)
+                };
+            }
+            Some(Some(Ok(event))) => {
+                was_ready |= matches!(event, Event::Ready(_) | Event::Resumed);
+                handle(event, channel_id, messages, connected);
+            }
             // The error's text quotes the whole event, messages included.
-            Err(error) if matches!(error.kind(), ReceiveMessageErrorType::Deserializing { .. }) => {
+            Some(Some(Err(error)))
+                if matches!(error.kind(), ReceiveMessageErrorType::Deserializing { .. }) =>
+            {
                 warn!("cannot understand an event from Discord, skipped it");
             }
-            Err(error) => {
-                connected.send_replace(false);
-                let error = anyhow::Error::new(error);
-                warn!("Discord connection error: {error:#}");
+            Some(Some(Err(error))) => {
+                return lost(format!("{:#}", anyhow::Error::new(error)));
             }
         }
     }
-    connected.send_replace(false);
-    error!("Discord closed the connection for good, nothing more will be received");
 }
 
-fn new_shard(token: String) -> anyhow::Result<Shard> {
-    // Shard::new panics if this fails, as it does without CA certificates.
+fn new_config(token: String) -> anyhow::Result<Config> {
+    // Building the configuration panics if this fails, as it does without CA certificates.
     Connector::new().context("cannot set up TLS")?;
     let intents = Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
-    Ok(Shard::new(ShardId::ONE, token, intents))
+    Ok(ConfigBuilder::new(token, intents).build())
 }
 
 fn handle(
@@ -181,10 +298,6 @@ fn handle(
             info!("connected to Discord");
             connected.send_replace(true);
         }
-        Event::GatewayClose(frame) => {
-            connected.send_replace(false);
-            log_close(frame);
-        }
         Event::MessageCreate(message) => {
             if let Some(message) = to_game_message(&message, channel_id) {
                 // Waiting for room would stop the shard's heartbeats.
@@ -197,31 +310,28 @@ fn handle(
     }
 }
 
-fn log_close(frame: Option<CloseFrame<'_>>) {
+fn describe(frame: Option<CloseFrame<'_>>) -> String {
     let Some(code) = frame.map(|frame| frame.code) else {
-        info!("disconnected from Discord");
-        return;
+        return "closed without a code".into();
     };
     match CloseCode::try_from(code) {
-        Ok(reason) if !reason.can_reconnect() => {
-            error!("Discord refused the connection with code {code}: {reason}");
-        }
-        _ => info!("disconnected from Discord with code {code}"),
+        Ok(reason) => format!("closed with code {code}, {reason}"),
+        Err(_) => format!("closed with code {code}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-    use std::time::Duration;
 
     use futures_util::{SinkExt as _, StreamExt as _};
     use serde_json::{Value, json};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
-    use tokio::time::timeout;
-    use tokio_websockets::{CloseCode as WebsocketCloseCode, Message as Frame, ServerBuilder};
-    use twilight_gateway::ConfigBuilder;
+    use tokio::time::{Instant, timeout};
+    use tokio_websockets::{
+        CloseCode as WebsocketCloseCode, Message as Frame, ServerBuilder, WebSocketStream,
+    };
     use twilight_model::gateway::payload::incoming::MessageCreate;
 
     use super::*;
@@ -456,13 +566,11 @@ mod tests {
     }
 
     #[test]
-    fn connection_events_set_the_connected_flag() {
+    fn resumption_sets_the_connected_flag() {
         let (messages, _received) = mpsc::channel(1);
         let connected = watch::Sender::new(false);
         handle(Event::Resumed, CHANNEL, &messages, &connected);
         assert!(*connected.borrow());
-        handle(Event::GatewayClose(None), CHANNEL, &messages, &connected);
-        assert!(!*connected.borrow());
     }
 
     #[test]
@@ -479,56 +587,104 @@ mod tests {
     // Twilight panics here if rustls cannot choose a crypto provider.
     #[tokio::test]
     async fn a_shard_can_be_built() {
-        assert!(new_shard(TOKEN.into()).is_ok());
+        let config = new_config(TOKEN.into()).unwrap();
+        Shard::with_config(ShardId::ONE, config);
     }
 
-    /// Plays Discord's part for one connection that ends in `close_code`.
-    /// Returns what the shard identified itself with.
-    async fn gateway(
+    type Socket = WebSocketStream<TcpStream>;
+
+    struct Gateway {
         listener: TcpListener,
-        close_code: u16,
-        close: oneshot::Receiver<()>,
-    ) -> Value {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (_, mut socket) = ServerBuilder::new().accept(stream).await.unwrap();
-        let hello = json!({ "op": 10, "d": { "heartbeat_interval": 45_000 } });
-        socket.send(Frame::text(hello.to_string())).await.unwrap();
-        let identify = loop {
-            let frame = socket.next().await.unwrap().unwrap();
-            let payload: Value = serde_json::from_str(frame.as_text().unwrap()).unwrap();
-            if payload["op"] == 2 {
-                break payload["d"].clone();
-            }
-        };
-        let ready = json!({
-            "v": 10,
-            "application": { "id": "1", "flags": 0 },
-            "guilds": [],
-            "resume_gateway_url": "ws://127.0.0.1:1",
-            "session_id": "session",
-            "user": {
-                "id": "1",
-                "username": "driver",
-                "discriminator": "0",
-                "avatar": null,
-                "mfa_enabled": false,
-            },
-        });
-        for (sequence, kind, data) in [
-            (1, "READY", ready),
-            (2, "MESSAGE_CREATE", saying("over the wire")),
-        ] {
-            let dispatch = json!({ "op": 0, "s": sequence, "t": kind, "d": data });
-            socket
-                .send(Frame::text(dispatch.to_string()))
-                .await
-                .unwrap();
+        url: String,
+    }
+
+    impl Gateway {
+        async fn bind() -> Gateway {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            Gateway { listener, url }
         }
-        close.await.unwrap();
-        let code = WebsocketCloseCode::try_from(close_code).unwrap();
+
+        fn config(&self) -> Config {
+            let config = new_config(TOKEN.into()).unwrap();
+            ConfigBuilder::from(config)
+                .proxy_url(self.url.clone())
+                .build()
+        }
+
+        /// The next connection that asks for something. A shard that is
+        /// dropped just after losing a connection has already opened another,
+        /// on which it never sends anything.
+        async fn connection(&self) -> TcpStream {
+            loop {
+                let (stream, _) = self.listener.accept().await.unwrap();
+                if matches!(stream.peek(&mut [0]).await, Ok(1..)) {
+                    break stream;
+                }
+            }
+        }
+
+        async fn accept(&self) -> Socket {
+            let stream = self.connection().await;
+            ServerBuilder::new().accept(stream).await.unwrap().1
+        }
+
+        /// Greets the shard and returns what it answers with.
+        async fn greet(&self, socket: &mut Socket) -> Value {
+            send(
+                socket,
+                json!({ "op": 10, "d": { "heartbeat_interval": 45_000 } }),
+            )
+            .await;
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                let payload: Value = serde_json::from_str(frame.as_text().unwrap()).unwrap();
+                if payload["op"] != 1 {
+                    break payload;
+                }
+            }
+        }
+
+        /// Accepts a connection and starts a session on it.
+        async fn start_session(&self) -> (Socket, Value) {
+            let mut socket = self.accept().await;
+            let identify = self.greet(&mut socket).await;
+            assert_eq!(identify["op"], 2);
+            let ready = json!({
+                "v": 10,
+                "application": { "id": "1", "flags": 0 },
+                "guilds": [],
+                "resume_gateway_url": self.url,
+                "session_id": "session",
+                "user": {
+                    "id": "1",
+                    "username": "driver",
+                    "discriminator": "0",
+                    "avatar": null,
+                    "mfa_enabled": false,
+                },
+            });
+            dispatch(&mut socket, 1, "READY", ready).await;
+            (socket, identify["d"].clone())
+        }
+    }
+
+    async fn send(socket: &mut Socket, payload: Value) {
+        socket.send(Frame::text(payload.to_string())).await.unwrap();
+    }
+
+    async fn dispatch(socket: &mut Socket, sequence: u64, kind: &str, data: Value) {
+        send(
+            socket,
+            json!({ "op": 0, "s": sequence, "t": kind, "d": data }),
+        )
+        .await;
+    }
+
+    async fn close(mut socket: Socket, code: u16) {
+        let code = WebsocketCloseCode::try_from(code).unwrap();
         socket.send(Frame::close(Some(code), "")).await.unwrap();
         while let Some(Ok(_)) = socket.next().await {}
-        identify
     }
 
     #[tokio::test]
@@ -538,26 +694,33 @@ mod tests {
             (4004, "Authentication Failed"),
             (4014, "Disallowed Intents"),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("ws://{}", listener.local_addr().unwrap());
-            let intents = new_shard(TOKEN.into()).unwrap().config().intents();
-            let config = ConfigBuilder::new(TOKEN.into(), intents)
-                .proxy_url(url)
-                .build();
+            let gateway = Gateway::bind().await;
             let (messages, mut received) = mpsc::channel(1);
             let connected = watch::Sender::new(false);
             let mut changes = connected.subscribe();
-            let shard = Shard::with_config(ShardId::ONE, config);
-            let receiving = receive(shard, CHANNEL, messages, connected.clone());
-            let (close, closing) = oneshot::channel();
+            let delays = Delays::default();
+            let receiving = receive(
+                gateway.config(),
+                delays,
+                CHANNEL,
+                messages,
+                connected.clone(),
+            );
+            let (closing, watched) = oneshot::channel::<()>();
+            let serving = async {
+                let (mut socket, identify) = gateway.start_session().await;
+                dispatch(&mut socket, 2, "MESSAGE_CREATE", saying("over the wire")).await;
+                watched.await.unwrap();
+                close(socket, close_code).await;
+                identify
+            };
             let watching = async {
                 changes.wait_for(|connected| *connected).await.unwrap();
                 let message = received.recv().await.unwrap();
-                close.send(()).unwrap();
+                closing.send(()).unwrap();
                 message
             };
-            let all =
-                async { tokio::join!(gateway(listener, close_code, closing), watching, receiving) };
+            let all = async { tokio::join!(serving, watching, receiving) };
             let (identify, message, ()) = timeout(Duration::from_secs(10), all).await.unwrap();
 
             assert_eq!(identify["intents"], (1 << 9) | (1 << 15));
@@ -566,6 +729,184 @@ mod tests {
             assert!(log().contains(reason), "{}", log());
         }
         assert!(!log().contains(TOKEN), "{}", log());
+    }
+
+    /// The ways a connection can be lost without the shard being refused.
+    #[derive(Clone, Copy, Debug)]
+    enum Loss {
+        RecoverableClose,
+        NoCloseFrame,
+        ReconnectRequest,
+    }
+
+    impl Loss {
+        async fn inflict(self, mut socket: Socket) {
+            match self {
+                Loss::RecoverableClose => close(socket, 4000).await,
+                Loss::NoCloseFrame => drop(socket),
+                Loss::ReconnectRequest => {
+                    send(&mut socket, json!({ "op": 7, "d": null })).await;
+                    while let Some(Ok(_)) = socket.next().await {}
+                }
+            }
+        }
+    }
+
+    const FIRST_DELAY: Duration = Duration::from_millis(100);
+    const MAX_DELAY: Duration = Duration::from_millis(400);
+
+    /// Loses a session, fails `attempts` reconnections in the same way, then
+    /// lets the shard resume and loses it once more. Returns the waits before
+    /// each new connection.
+    async fn recover(loss: Loss, refused_upgrade: bool) -> Vec<Duration> {
+        let gateway = Gateway::bind().await;
+        let (messages, _received) = mpsc::channel(1);
+        let connected = watch::Sender::new(false);
+        let mut changes = connected.subscribe();
+        let delays = Delays {
+            first: FIRST_DELAY,
+            max: MAX_DELAY,
+        };
+        let receiving = receive(
+            gateway.config(),
+            delays,
+            CHANNEL,
+            messages,
+            connected.clone(),
+        );
+        let (seen_up, mut up) = mpsc::channel(1);
+        let serving = async {
+            let mut waits = Vec::new();
+            let (socket, _) = gateway.start_session().await;
+            up.recv().await.unwrap();
+            let mut lost_at = Instant::now();
+            loss.inflict(socket).await;
+            for _ in 0..3 {
+                if refused_upgrade {
+                    let stream = gateway.connection().await;
+                    waits.push(lost_at.elapsed());
+                    lost_at = Instant::now();
+                    drop(stream);
+                } else {
+                    let mut socket = gateway.accept().await;
+                    waits.push(lost_at.elapsed());
+                    // Dropped any sooner, the shard is never seen connected.
+                    if matches!(loss, Loss::NoCloseFrame) {
+                        gateway.greet(&mut socket).await;
+                    }
+                    lost_at = Instant::now();
+                    loss.inflict(socket).await;
+                }
+                assert!(!*connected.borrow());
+            }
+            let mut socket = gateway.accept().await;
+            waits.push(lost_at.elapsed());
+            let resume = gateway.greet(&mut socket).await;
+            assert_eq!(resume["op"], 6);
+            assert_eq!(resume["d"]["session_id"], "session");
+            dispatch(&mut socket, 2, "RESUMED", json!({})).await;
+            up.recv().await.unwrap();
+            let lost_at = Instant::now();
+            loss.inflict(socket).await;
+            let _socket = gateway.accept().await;
+            waits.push(lost_at.elapsed());
+            waits
+        };
+        let watching = async {
+            loop {
+                changes.wait_for(|connected| *connected).await.unwrap();
+                seen_up.send(()).await.unwrap();
+                changes.wait_for(|connected| !*connected).await.unwrap();
+            }
+        };
+        let all = async {
+            tokio::select! {
+                waits = serving => waits,
+                () = receiving => panic!("receiving ended"),
+                () = watching => unreachable!(),
+            }
+        };
+        timeout(Duration::from_secs(10), all).await.unwrap()
+    }
+
+    // The waits double up to the maximum, and start over after a resumption.
+    fn assert_spaced(waits: &[Duration]) {
+        let expected = [1, 2, 4, 4, 1].map(|factor| FIRST_DELAY * factor);
+        assert_eq!(waits.len(), expected.len(), "{waits:?}");
+        for (wait, expected) in waits.iter().zip(expected) {
+            assert!(*wait >= expected, "{waits:?}");
+        }
+        assert!(waits[4] < MAX_DELAY, "{waits:?}");
+    }
+
+    #[tokio::test]
+    async fn recoverable_closes_are_retried_ever_more_slowly() {
+        assert_spaced(&recover(Loss::RecoverableClose, false).await);
+    }
+
+    #[tokio::test]
+    async fn connections_dropped_without_a_close_frame_are_noticed_and_spaced() {
+        assert_spaced(&recover(Loss::NoCloseFrame, false).await);
+    }
+
+    #[tokio::test]
+    async fn requested_reconnections_resume_after_a_delay() {
+        assert_spaced(&recover(Loss::ReconnectRequest, false).await);
+    }
+
+    // Twilight's own delay after a failed connection starts at a whole second.
+    #[tokio::test]
+    async fn failed_connections_wait_only_the_delay() {
+        let waits = recover(Loss::NoCloseFrame, true).await;
+        assert_spaced(&waits);
+        assert!(
+            waits.iter().all(|wait| *wait < Duration::from_secs(1)),
+            "{waits:?}"
+        );
+    }
+
+    // Twilight can connect, lose the connection and start over within one poll.
+    #[tokio::test]
+    async fn connections_dropped_at_once_stay_few() {
+        let gateway = Gateway::bind().await;
+        let (messages, _received) = mpsc::channel(1);
+        let delays = Delays {
+            first: FIRST_DELAY,
+            max: MAX_DELAY,
+        };
+        let connected = watch::Sender::new(false);
+        let receiving = receive(
+            gateway.config(),
+            delays,
+            CHANNEL,
+            messages,
+            connected.clone(),
+        );
+        let mut connections = 0;
+        let serving = async {
+            loop {
+                drop(gateway.accept().await);
+                connections += 1;
+            }
+        };
+        let all = async { tokio::join!(serving, receiving) };
+        assert!(timeout(Duration::from_secs(1), all).await.is_err());
+        eprintln!("{connections} connections");
+        // Unbounded, there are thousands.
+        assert!((2..200).contains(&connections), "{connections}");
+        assert!(!*connected.borrow());
+    }
+
+    #[test]
+    fn delays_start_at_a_second_and_stop_at_a_minute() {
+        let delays = Delays::default();
+        let mut delay = delays.first;
+        let mut seconds = Vec::new();
+        for _ in 0..8 {
+            seconds.push(delay.as_secs());
+            delay = delays.after(delay);
+        }
+        assert_eq!(seconds, [1, 2, 4, 8, 16, 32, 60, 60]);
     }
 
     #[test]
