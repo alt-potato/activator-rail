@@ -19,21 +19,20 @@ The driver never kills a server, and does not restart one that crashed.
 - To build the mod: a JDK from 17 to 20.
 - A Forge 1.20.1 server, 47.1.0 or newer.
 - For the map: the BlueMap command-line version and the Java version it asks for (25 for BlueMap 5.31), nginx, PHP 7.4 or newer with PHP-FPM, and MariaDB, MySQL or PostgreSQL.
+  PHP also needs its PDO driver, `pdo_mysql` or `pdo_pgsql`: package `php-mysql` or `php-pgsql` on Debian and Ubuntu, `php-mysqlnd` or `php-pgsql` on Oracle Linux and similar; on Arch, `pdo_mysql` is enabled in `php.ini`.
 
 ## Build
 
-The driver:
+Run these from the repository root. The driver:
 
 ```sh
-cd driver
-cargo build --release
+(cd driver && cargo build --release)
 ```
 
 The mod, with the path to your JDK:
 
 ```sh
-cd bridge-mod
-JAVA_HOME=/path/to/jdk-17 ./gradlew build
+(cd bridge-mod && JAVA_HOME=/path/to/jdk-17 ./gradlew build)
 ```
 
 The mod does not have to be built on the server.
@@ -121,18 +120,30 @@ BlueMap's wiki covers [installation](https://bluemap.bluecolored.de/wiki/getting
 1. Create a database and a database user for BlueMap.
 2. Put the BlueMap command-line jar in `bluemap.directory`, named as in `bluemap.command`, and run it there once with no options. It writes its configuration to `config/`.
 3. In `config/core.conf`, read and accept the download (`accept-download`).
-4. In `config/webapp.conf`, set `webroot` to a folder that nginx can read, such as `/srv/bluemap/web`, and that your user can write to.
+4. In `config/webapp.conf`, set `webroot` to a folder that nginx can read, such as `/srv/bluemap/web`, and that your user can write to: `sudo install -d -o "$USER" /srv/bluemap/web`.
 5. BlueMap does not include a database driver. Download one (for MariaDB, Connector/J) into `bluemap.directory`. In `config/storages/sql.conf`, set `driver-jar`, `driver-class`, `connection-url` and the user and password.
 6. In each file in `config/maps/`, set `world` to the server's world folder and `storage` to `"sql"`.
 7. Run `activator-rail msg bluemap-start`. It creates the web app and starts rendering.
-8. In the webroot, set the database settings at the top of `sql.php`.
-9. Copy `examples/nginx/bluemap.conf` to `/etc/nginx/conf.d/`, adjust it, check it with `nginx -t` and reload nginx. Open the port in the host's firewall and in the cloud provider's rules.
+8. In the webroot, set the database settings at the top of `sql.php`. It assumes MySQL or MariaDB; for PostgreSQL, set `$driver = 'pgsql'` and `$port = 5432`.
+9. Copy `examples/nginx/bluemap.conf` to `/etc/nginx/conf.d/` and adjust it; the PHP-FPM socket path differs between distributions, and some nginx packages (such as Arch's) need `include /etc/nginx/conf.d/*.conf;` added inside the `http` block of `nginx.conf`. Check it with `nginx -t` and reload nginx. Open the port in the host's firewall and in the cloud provider's rules.
 
 `sql.conf` and `sql.php` contain the database password.
-Make `sql.conf` readable only by you, and `sql.php` only by you and the PHP-FPM user.
+Limit them with `chmod 600 config/storages/sql.conf`, and for `sql.php`, using PHP-FPM's group (often `www-data` or `apache`):
+
+```sh
+sudo chgrp apache /srv/bluemap/web/sql.php
+chmod 640 /srv/bluemap/web/sql.php
+```
+
+With SELinux (Oracle Linux and similar), also label the webroot and let PHP-FPM reach the database:
+
+```sh
+sudo semanage fcontext -a -t httpd_sys_content_t '/srv/bluemap/web(/.*)?' && sudo restorecon -Rv /srv/bluemap/web
+sudo setsebool -P httpd_can_network_connect_db on
+```
 
 Modded blocks need the two options in the example command: `-n` with the folder that holds the mod jars, and `-v` with the Minecraft version.
-If blocks were already rendered without their textures, run BlueMap once by hand with `-f` added to render everything again.
+If blocks were already rendered without their textures, run `bluemap-stop`, then run `bluemap.command` once by hand in `bluemap.directory` with `-f` added and `-u` removed to render everything again, and `bluemap-start`.
 
 For `health_url`, use a map file that comes from the database, such as `http://localhost/maps/overworld/settings.json`.
 It loads only when nginx, PHP and the database all work.
@@ -166,6 +177,7 @@ Use `server-start` and `bluemap-start`.
 
 **Stop the server, and wait for `status` to show `stopped`, before shutting down or rebooting the host.**
 The driver does not stop it for you, and the system may kill it in the middle of a save.
+`bridge: connected` means a server is still up, even beside `server: stopped`; stop it with `server-command stop`.
 
 ## Console
 
@@ -212,6 +224,9 @@ A mistake in `config.toml`, or a `secrets.toml` that other users can read, stops
 
 **The server stops right after `server-start`.**
 The console closes when Java exits, so run the command from `server.command` by hand in the server's folder, or read `logs/latest.log`.
+
+**BlueMap stops right after `bluemap-start`.**
+Its console closes with it, so run `bluemap.command` by hand in `bluemap.directory` to see the error.
 
 **The server stays `starting`.**
 Attach and see whether it is still loading. If it has finished, check that the mod is in `mods` and that `status` shows `bridge: connected`.
