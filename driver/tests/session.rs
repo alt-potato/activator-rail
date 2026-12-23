@@ -159,7 +159,7 @@ async fn arguments_are_not_shell_expanded() {
 async fn terminate_sends_sigterm() {
     let tmux = Tmux::new();
     let session = tmux.session("minecraft");
-    let script = "trap 'echo TERM > signal; exit' TERM; : > ready; \
+    let script = "trap 'echo TERM > tmp && mv tmp signal; exit' TERM; : > ready; \
                   while :; do sleep 0.05; done";
     tmux.spawn_script(&session, script).await;
     wait_for_file(&tmux.path("ready")).await;
@@ -174,7 +174,7 @@ async fn terminate_sends_sigterm() {
 async fn terminate_signals_the_spawned_process_whichever_window_is_active() {
     let tmux = Tmux::new();
     let session = tmux.session("minecraft");
-    let script = "trap 'echo TERM > signal; exit' TERM; : > ready; \
+    let script = "trap 'echo TERM > tmp && mv tmp signal; exit' TERM; : > ready; \
                   while :; do sleep 0.05; done";
     tmux.spawn_script(&session, script).await;
     wait_for_file(&tmux.path("ready")).await;
