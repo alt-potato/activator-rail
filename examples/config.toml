@@ -41,3 +41,12 @@ notify = ["chat", "stopped_unexpectedly", "slow_stop"]
 # stopped_unexpectedly = ["Server stopped unexpectedly", "The train has derailed!"]
 # joined = ["{player} joined the game", "{player} hopped on"]
 # left = ["{player} left the game", "{player} got off"]
+
+# The bot's status. These are the usual texts; players = "" hides the count.
+# [discord.status]
+# playing = "Minecraft"
+# players = "{online}/{max} players"
+# starting = "Server starting…"
+# stopping = "Server stopping…"
+# restarting = "Server restarting…"
+# stopped = "Server down"

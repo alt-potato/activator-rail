@@ -84,6 +84,7 @@ pub struct Daemon {
 pub async fn run(config: Config, secrets: Secrets, paths: Paths, tmux_label: &str) -> Result<()> {
     let shutdown = termination()?;
     let channel_id = config.discord.channel_id;
+    let texts = config.discord.status.clone();
     let daemon = Daemon::open(
         config,
         Destinations {
@@ -105,6 +106,7 @@ pub async fn run(config: Config, secrets: Secrets, paths: Paths, tmux_label: &st
         messages,
         connected,
         shown.subscribe(),
+        texts,
     ));
     let inbound = DiscordInbound {
         messages: received,

@@ -11,7 +11,7 @@ use crate::notice::Notice;
 pub use inbound::{GameMessage, run, to_game_message};
 pub use messages::Messages;
 pub use outbound::{Destinations, Outbound, bot_url};
-pub use presence::ServerStatus;
+pub use presence::{ServerStatus, StatusTexts};
 
 const SUPPRESS_NOTIFICATIONS: u32 = 1 << 12;
 const CONTENT_LIMIT: usize = 2000;

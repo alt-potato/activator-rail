@@ -17,7 +17,7 @@ use twilight_model::channel::Message;
 use twilight_model::channel::message::{Mention, MessageType};
 use twilight_model::gateway::CloseCode;
 
-use super::presence::{Announcer, ServerStatus, presence};
+use super::presence::{Announcer, ServerStatus, StatusTexts, presence};
 
 const TEXT_LIMIT: usize = 512;
 // A connection attempt takes a handful. One that takes more is taken to be a
@@ -140,6 +140,7 @@ pub async fn run(
     messages: mpsc::Sender<GameMessage>,
     connected: watch::Sender<bool>,
     status: watch::Receiver<Option<ServerStatus>>,
+    texts: StatusTexts,
 ) {
     let config = match new_config(token) {
         Ok(config) => config,
@@ -150,7 +151,7 @@ pub async fn run(
         }
     };
     let delays = Delays::default();
-    let announcer = Announcer::new(status);
+    let announcer = Announcer::new(status, texts);
     receive(config, delays, channel_id, messages, connected, announcer).await;
 }
 
@@ -269,7 +270,7 @@ async fn follow(
             item = next_item => item,
             // Before the shard is ready, this would add to its polls.
             status = announcer.next(), if was_ready => {
-                shard.command(&presence(&status));
+                shard.command(&presence(&status, &announcer.texts));
                 continue;
             }
         };
@@ -710,7 +711,7 @@ mod tests {
 
     /// An announcer with nothing to say.
     fn silent() -> Announcer {
-        Announcer::new(watch::Sender::new(None).subscribe())
+        Announcer::new(watch::Sender::new(None).subscribe(), StatusTexts::default())
     }
 
     /// The next payload that is not a heartbeat.
@@ -735,6 +736,10 @@ mod tests {
             })
         };
         let statuses = watch::Sender::new(running(1));
+        let texts = StatusTexts {
+            players: "{online} online".into(),
+            ..StatusTexts::default()
+        };
         let delays = Delays {
             first: FIRST_DELAY,
             max: MAX_DELAY,
@@ -745,13 +750,13 @@ mod tests {
             CHANNEL,
             messages,
             watch::Sender::new(false),
-            Announcer::new(statuses.subscribe()),
+            Announcer::new(statuses.subscribe(), texts),
         );
         let serving = async {
             let (mut socket, _) = gateway.start_session().await;
             let shown = receive_payload(&mut socket).await;
             assert_eq!(shown["op"], 3);
-            assert_eq!(shown["d"]["activities"][0]["state"], "1/10 players");
+            assert_eq!(shown["d"]["activities"][0]["state"], "1 online");
             close(socket, 4000).await;
 
             // Changes made while disconnected are caught up on.
@@ -760,7 +765,7 @@ mod tests {
             assert_eq!(gateway.greet(&mut socket).await["op"], 6);
             dispatch(&mut socket, 2, "RESUMED", json!({})).await;
             let shown = receive_payload(&mut socket).await;
-            assert_eq!(shown["d"]["activities"][0]["state"], "2/10 players");
+            assert_eq!(shown["d"]["activities"][0]["state"], "2 online");
         };
         let all = async {
             tokio::select! {
@@ -1018,6 +1023,7 @@ mod tests {
                 messages,
                 connected.clone(),
                 watch::Sender::new(None).subscribe(),
+                StatusTexts::default(),
             ));
             assert!(!*connected.borrow());
             return;

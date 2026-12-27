@@ -88,6 +88,7 @@ Use absolute paths; `~` and variables are not expanded.
 | `discord.channel_id` | the channel to relay |
 | `discord.avatar_url` | avatar for player messages; `{uuid}` is replaced with the player's UUID |
 | `discord.presence` | whether the bot shows the server's state and player count (default true) |
+| `discord.status` | the texts of that status; see [Status](#status) |
 | `discord.notify` | which events notify people; see [Notifications](#notifications) |
 | `discord.messages` | what the bot says about server events; see [Messages](#messages) |
 
@@ -120,14 +121,31 @@ The same rule applies to `bluemap.command`.
 The webhook posts player chat, with each player's name and avatar. The bot posts everything else and reads the channel, so both must use the same channel.
 Messages from bots and webhooks are not shown in game.
 
+### Status
+
 While the server runs, the bot's status is "Playing Minecraft" with the number of players, such as "3/10 players".
 Otherwise it says that the server is starting, stopping, restarting or down.
 The bot is offline while the driver is not running.
 
+To change the texts, set any of these in `config.toml`. These are the defaults:
+
+```toml
+[discord.status]
+playing = "Minecraft"
+players = "{online}/{max} players"
+starting = "Server starting…"
+stopping = "Server stopping…"
+restarting = "Server restarting…"
+stopped = "Server down"
+```
+
+Discord puts "Playing" before `playing`.
+With `players = ""`, the number of players is not shown.
+
 ### Notifications
 
 Player chat, unexpected stops and slow stops notify people; other events are posted as silent messages.
-To choose the events that notify, list them all under `[discord]`, above `[discord.messages]`:
+To choose the events that notify, list them all under `[discord]`, above `[discord.status]` and `[discord.messages]`:
 
 ```toml
 notify = ["chat", "stopped_unexpectedly", "slow_stop", "online"]

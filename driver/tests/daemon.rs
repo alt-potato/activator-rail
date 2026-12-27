@@ -12,7 +12,7 @@ use std::time::Duration;
 use activator_rail::config::{BlueMapConfig, Config, DiscordConfig, Paths, ServerConfig};
 use activator_rail::control;
 use activator_rail::daemon::{Daemon, DiscordInbound, Timing, termination};
-use activator_rail::discord::{Destinations, GameMessage, Messages, ServerStatus};
+use activator_rail::discord::{Destinations, GameMessage, Messages, ServerStatus, StatusTexts};
 use activator_rail::lifecycle::State;
 use activator_rail::notice::Event;
 use activator_rail::protocol::PlayerCount;
@@ -109,6 +109,7 @@ impl World {
                 avatar_url: "https://avatars.invalid/{uuid}".into(),
                 presence: self.presence,
                 notify: vec![Event::Chat, Event::StoppedUnexpectedly, Event::SlowStop],
+                status: StatusTexts::default(),
                 messages: Messages {
                     restarting_scheduled: Some(vec!["Daily restart".into()].try_into().unwrap()),
                     ..Messages::default()

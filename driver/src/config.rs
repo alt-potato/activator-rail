@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use crate::discord::Messages;
+use crate::discord::{Messages, StatusTexts};
 use crate::notice::Event;
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +44,8 @@ pub struct DiscordConfig {
     pub presence: bool,
     #[serde(default = "default_notify")]
     pub notify: Vec<Event>,
+    #[serde(default)]
+    pub status: StatusTexts,
     #[serde(default)]
     pub messages: Messages,
 }
@@ -280,6 +282,22 @@ mod tests {
         let messages = load_config(&set).unwrap().discord.messages;
         assert_eq!(messages.starting.pick(), "Soon");
         assert_eq!(messages.online.pick(), "Server is online");
+    }
+
+    #[test]
+    fn unusable_status_texts_are_rejected_with_their_line() {
+        let line = format!("line {}:", EXAMPLE.lines().count() + 4);
+        for (wrong, expected) in [
+            ("stopped = \"\"", "blank"),
+            ("stoped = \"hunter2\"", "`stoped`"),
+            ("stopped = [\"hunter2\"]", "expected a string"),
+        ] {
+            let text = format!("{EXAMPLE}\n[discord.status]\nplaying = \"x\"\n{wrong}\n");
+            let error = format!("{:#}", load_config(&text).unwrap_err());
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains(&line), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     #[test]

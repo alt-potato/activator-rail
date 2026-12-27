@@ -157,7 +157,7 @@ Silent messages set Discord's `SUPPRESS_NOTIFICATIONS` flag.
 - Messages from bots and webhooks are ignored, which prevents echo loops.
 - Discord messages appear in game with the author's display name. Line breaks become spaces, and attachments appear as links.
 - Outgoing messages keep their order, obey rate limits and are retried on temporary failures. The queue is bounded and drops the oldest message when full.
-- The bot's presence shows the server's state and player count. Changes are sent at most every 5 seconds, and again for each new gateway session. Discord ignores `details` from bots, so the count is in `state`.
+- The bot's presence shows the server's state and player count. Changes are sent at most every 5 seconds, and again for each new gateway session. Discord ignores `details` from bots, so the count is in `state`. The texts can be set in `config.toml`, one for each state, as random ones would change with every update.
 - On shutdown, the driver spends a few seconds sending what is queued.
 
 A Discord outage never blocks server management.
