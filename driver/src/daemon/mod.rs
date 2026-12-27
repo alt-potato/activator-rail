@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 use crate::bridge::Bridge;
 use crate::config::{BlueMapConfig, Config, Paths, Secrets, ServerConfig};
 use crate::control;
-use crate::discord::{self, GameMessage, Outbound, ServerStatus};
+use crate::discord::{self, Destinations, GameMessage, Outbound, ServerStatus, bot_url};
 use crate::protocol::{FromMod, ToMod};
 use crate::session::{BLUEMAP_SESSION, SERVER_SESSION, Session, TMUX_LIMIT};
 use crate::socket::{self, SocketFile};
@@ -86,7 +86,11 @@ pub async fn run(config: Config, secrets: Secrets, paths: Paths, tmux_label: &st
     let channel_id = config.discord.channel_id;
     let daemon = Daemon::open(
         config,
-        secrets.webhook_url,
+        Destinations {
+            webhook_url: secrets.webhook_url,
+            bot_url: bot_url(channel_id),
+            bot_token: secrets.bot_token.clone(),
+        },
         &paths,
         tmux_label,
         Timing::default(),
@@ -127,7 +131,7 @@ impl Daemon {
     /// Must be called from within a Tokio runtime.
     pub fn open(
         config: Config,
-        webhook_url: String,
+        destinations: Destinations,
         paths: &Paths,
         tmux_label: &str,
         timing: Timing,
@@ -149,7 +153,7 @@ impl Daemon {
             control,
             bridge,
             events,
-            outbound: Outbound::start(webhook_url, config.discord.avatar_url),
+            outbound: Outbound::start(destinations, config.discord.avatar_url),
             server: config.server,
             server_env: vec![("ACTIVATOR_RAIL_BRIDGE".into(), bridge_variable.into())],
             server_service: service(SERVER_SESSION),

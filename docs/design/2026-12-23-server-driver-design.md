@@ -134,7 +134,8 @@ Deaths and advancements respect the game rules and advancement settings that con
 
 ## Discord
 
-Messages are sent through a webhook and received through a bot, which needs the message content intent.
+Player chat is sent through a webhook, as a bot cannot change its name and avatar for each message.
+Everything else is sent and received through a bot, which needs the message content intent and permission to post in the channel.
 
 | Event | Notifies |
 |---|---|

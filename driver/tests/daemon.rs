@@ -12,7 +12,7 @@ use std::time::Duration;
 use activator_rail::config::{BlueMapConfig, Config, DiscordConfig, Paths, ServerConfig};
 use activator_rail::control;
 use activator_rail::daemon::{Daemon, DiscordInbound, Timing, termination};
-use activator_rail::discord::{GameMessage, ServerStatus};
+use activator_rail::discord::{Destinations, GameMessage, ServerStatus};
 use activator_rail::lifecycle::State;
 use activator_rail::protocol::PlayerCount;
 use activator_rail::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
@@ -115,8 +115,12 @@ impl World {
             reconnect_limit: self.reconnect_limit,
             tmux_limit: self.tmux_limit,
         };
-        let webhook = format!("{}/webhook-secret", self.web.uri());
-        Daemon::open(config, webhook, &self.paths, &self.tmux.label, timing)
+        let destinations = Destinations {
+            webhook_url: format!("{}/webhook-secret", self.web.uri()),
+            bot_url: format!("{}/bot", self.web.uri()),
+            bot_token: "bot-secret".into(),
+        };
+        Daemon::open(config, destinations, &self.paths, &self.tmux.label, timing)
     }
 
     fn daemon(&self) -> Running {
@@ -252,9 +256,12 @@ impl World {
         let requests = self.web.received_requests().await.unwrap();
         requests
             .iter()
-            .filter(|request| request.url.path() == "/webhook-secret")
+            .filter(|request| request.url.path() != "/map")
             .map(|request| {
                 let body: Value = request.body_json().unwrap();
+                let is_chat = body.get("avatar_url").is_some();
+                let expected = if is_chat { "/webhook-secret" } else { "/bot" };
+                assert_eq!(request.url.path(), expected, "{body}");
                 let content = body["content"].as_str().unwrap().into();
                 (content, body.get("flags").is_none())
             })

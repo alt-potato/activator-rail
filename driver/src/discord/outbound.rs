@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, RETRY_AFTER};
-use reqwest::{Client, ClientBuilder, StatusCode, redirect};
+use reqwest::header::{AUTHORIZATION, HeaderMap, RETRY_AFTER, USER_AGENT};
+use reqwest::{Client, ClientBuilder, Response, StatusCode, redirect};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -12,8 +12,54 @@ use super::payload;
 use crate::notice::Notice;
 
 const CAPACITY: usize = 200;
+// Discord requires bots to identify themselves in this form.
+const BOT_USER_AGENT: &str = concat!(
+    "DiscordBot (activator-rail, ",
+    env!("CARGO_PKG_VERSION"),
+    ")"
+);
 
-/// Posts notices to a webhook in order, from a task of its own.
+/// Where messages are posted. The URL of the webhook and the token are credentials.
+pub struct Destinations {
+    pub webhook_url: String,
+    pub bot_url: String,
+    pub bot_token: String,
+}
+
+/// Where a bot posts messages to the channel.
+pub fn bot_url(channel_id: u64) -> String {
+    format!("https://discord.com/api/v10/channels/{channel_id}/messages")
+}
+
+#[derive(Clone, Copy)]
+enum Sender {
+    Bot,
+    Webhook,
+}
+
+impl Sender {
+    // Only a webhook can take on each player's name and avatar.
+    fn of(notice: &Notice) -> Sender {
+        match notice {
+            Notice::PlayerChat { .. } => Sender::Webhook,
+            _ => Sender::Bot,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Sender::Bot => "bot",
+            Sender::Webhook => "webhook",
+        }
+    }
+}
+
+struct Message {
+    sender: Sender,
+    body: Value,
+}
+
+/// Posts notices in order, from a task of its own.
 pub struct Outbound {
     /// Absent if no HTTP client could be built, and then nothing is sent.
     queue: Option<watch::Sender<Queue>>,
@@ -22,7 +68,7 @@ pub struct Outbound {
 
 #[derive(Default)]
 struct Queue {
-    waiting: VecDeque<Value>,
+    waiting: VecDeque<Message>,
     sending: bool,
 }
 
@@ -57,17 +103,21 @@ impl Timing {
 
 impl Outbound {
     /// Must be called from within a Tokio runtime.
-    pub fn start(webhook_url: String, avatar_template: String) -> Outbound {
-        Outbound::with_timing(webhook_url, avatar_template, Timing::default())
+    pub fn start(destinations: Destinations, avatar_template: String) -> Outbound {
+        Outbound::with_timing(destinations, avatar_template, Timing::default())
     }
 
-    fn with_timing(webhook_url: String, avatar_template: String, timing: Timing) -> Outbound {
-        Outbound::with_client(Client::builder(), webhook_url, avatar_template, timing)
+    fn with_timing(
+        destinations: Destinations,
+        avatar_template: String,
+        timing: Timing,
+    ) -> Outbound {
+        Outbound::with_client(Client::builder(), destinations, avatar_template, timing)
     }
 
     fn with_client(
         client: ClientBuilder,
-        webhook_url: String,
+        destinations: Destinations,
         avatar_template: String,
         timing: Timing,
     ) -> Outbound {
@@ -80,7 +130,7 @@ impl Outbound {
         let queue = match client {
             Ok(client) => {
                 let queue = watch::Sender::new(Queue::default());
-                tokio::spawn(send_queued(queue.clone(), client, webhook_url, timing));
+                tokio::spawn(send_queued(queue.clone(), client, destinations, timing));
                 Some(queue)
             }
             Err(error) => {
@@ -100,7 +150,10 @@ impl Outbound {
         let Some(queue) = &self.queue else {
             return;
         };
-        let message = payload(&notice, &self.avatar_template);
+        let message = Message {
+            sender: Sender::of(&notice),
+            body: payload(&notice, &self.avatar_template),
+        };
         queue.send_modify(|queue| {
             if queue.waiting.len() == CAPACITY {
                 queue.waiting.pop_front();
@@ -121,7 +174,12 @@ impl Outbound {
     }
 }
 
-async fn send_queued(queue: watch::Sender<Queue>, client: Client, url: String, timing: Timing) {
+async fn send_queued(
+    queue: watch::Sender<Queue>,
+    client: Client,
+    destinations: Destinations,
+    timing: Timing,
+) {
     let mut changes = queue.subscribe();
     // The sender held here keeps the channel open, so waiting cannot fail.
     while changes
@@ -135,25 +193,46 @@ async fn send_queued(queue: watch::Sender<Queue>, client: Client, url: String, t
             queue.sending = message.is_some();
         });
         if let Some(message) = message {
-            deliver(&client, &url, &message, timing).await;
+            deliver(&client, &destinations, &message, timing).await;
             queue.send_modify(|queue| queue.sending = false);
         }
     }
 }
 
-/// Retries until the webhook accepts the message or refuses it for good.
-/// Errors and response bodies can quote the URL, which is a credential.
-async fn deliver(client: &Client, url: &str, message: &Value, timing: Timing) {
+async fn send(
+    client: &Client,
+    destinations: &Destinations,
+    message: &Message,
+) -> reqwest::Result<Response> {
+    let request = match message.sender {
+        Sender::Webhook => client.post(&destinations.webhook_url),
+        Sender::Bot => client
+            .post(&destinations.bot_url)
+            .header(USER_AGENT, BOT_USER_AGENT)
+            .header(AUTHORIZATION, format!("Bot {}", destinations.bot_token)),
+    };
+    let mut request = request.json(&message.body).build()?;
+    if let Some(token) = request.headers_mut().get_mut(AUTHORIZATION) {
+        // Keeps it out of the logs of the HTTP libraries.
+        token.set_sensitive(true);
+    }
+    client.execute(request).await
+}
+
+/// Retries until Discord accepts the message or refuses it for good.
+/// Errors and response bodies can quote the webhook's URL, which is a credential.
+async fn deliver(client: &Client, destinations: &Destinations, message: &Message, timing: Timing) {
+    let sender = message.sender.name();
     let mut backoff = timing.first_backoff;
     loop {
-        let requested_wait = match client.post(url).json(message).send().await {
+        let requested_wait = match send(client, destinations, message).await {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
                     return;
                 }
                 if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
-                    warn!("Discord rejected a message with {status}, dropped it");
+                    warn!("Discord rejected a message from the {sender} with {status}, dropped it");
                     return;
                 }
                 warn!("Discord answered {status}, retrying");
@@ -200,6 +279,7 @@ pub(in crate::discord) mod tests {
     use super::*;
 
     const TOKEN: &str = "secret-token";
+    const BOT_TOKEN: &str = "hidden-bot-token";
     const AVATARS: &str = "https://avatars.invalid/{uuid}";
     const PATIENT: Duration = Duration::from_secs(10);
 
@@ -215,12 +295,32 @@ pub(in crate::discord) mod tests {
         format!("{}/api/webhooks/1/{TOKEN}", server.uri())
     }
 
-    fn outbound_with(url: String, timing: Timing) -> Outbound {
-        Outbound::with_timing(url, AVATARS.into(), timing)
+    fn destinations(webhook_url: String, bot_url: String) -> Destinations {
+        Destinations {
+            webhook_url,
+            bot_url,
+            bot_token: BOT_TOKEN.into(),
+        }
+    }
+
+    fn both(server: &MockServer) -> Destinations {
+        destinations(url(server), format!("{}/bot", server.uri()))
+    }
+
+    fn outbound_with(destinations: Destinations, timing: Timing) -> Outbound {
+        Outbound::with_timing(destinations, AVATARS.into(), timing)
     }
 
     fn outbound(server: &MockServer) -> Outbound {
-        outbound_with(url(server), quick())
+        outbound_with(both(server), quick())
+    }
+
+    fn chat(text: &str) -> Notice {
+        Notice::PlayerChat {
+            name: "Steve".into(),
+            uuid: "1234-abcd".into(),
+            text: text.into(),
+        }
     }
 
     fn say(text: impl ToString) -> Notice {
@@ -302,6 +402,54 @@ pub(in crate::discord) mod tests {
     }
 
     #[tokio::test]
+    async fn only_player_chat_uses_the_webhook() {
+        let server = MockServer::start().await;
+        accept(&server).await;
+        let outbound = outbound(&server);
+        outbound.post(Notice::Joined("Steve".into()));
+        outbound.post(chat("hi"));
+        outbound.post(say("back at 5"));
+        outbound.flush(PATIENT).await;
+
+        let requests = server.received_requests().await.unwrap();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let header = |name| Some(request.headers.get(name)?.to_str().unwrap());
+                (request.url.path(), header("Authorization"))
+            })
+            .collect();
+        let bot = ("/bot", Some("Bot hidden-bot-token"));
+        assert_eq!(sent, [bot, ("/api/webhooks/1/secret-token", None), bot]);
+        let agent = requests[0].headers["User-Agent"].to_str().unwrap();
+        assert!(agent.starts_with("DiscordBot ("), "{agent}");
+    }
+
+    #[test]
+    fn the_bot_posts_to_the_channel() {
+        assert_eq!(
+            bot_url(42),
+            "https://discord.com/api/v10/channels/42/messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejections_name_the_sender() {
+        capture_log();
+        let server = MockServer::start().await;
+        respond(&server, ResponseTemplate::new(403), 2).await;
+        let outbound = outbound(&server);
+        outbound.post(say("one"));
+        outbound.post(chat("two"));
+        outbound.flush(PATIENT).await;
+        let log = log();
+        for sender in ["bot", "webhook"] {
+            let expected = format!("rejected a message from the {sender} with 403");
+            assert!(log.contains(&expected), "no {expected:?} in {log}");
+        }
+    }
+
+    #[tokio::test]
     async fn rate_limit_waits_for_retry_after() {
         let server = MockServer::start().await;
         let limited = ResponseTemplate::new(429).insert_header("Retry-After", "0.2");
@@ -366,7 +514,7 @@ pub(in crate::discord) mod tests {
             request_timeout: Duration::from_millis(100),
             ..quick()
         };
-        let outbound = outbound_with(url(&server), timing);
+        let outbound = outbound_with(both(&server), timing);
         outbound.post(say("one"));
         outbound.flush(PATIENT).await;
         assert_eq!(received(&server).await, ["one", "one"]);
@@ -436,7 +584,7 @@ pub(in crate::discord) mod tests {
         // An unusable header value makes building fail, as missing CA certificates do.
         let outbound = Outbound::with_client(
             Client::builder().user_agent("\n"),
-            url(&server),
+            both(&server),
             AVATARS.into(),
             quick(),
         );
@@ -452,31 +600,46 @@ pub(in crate::discord) mod tests {
     }
 
     #[tokio::test]
-    async fn errors_do_not_contain_the_webhook_url() {
+    async fn errors_do_not_contain_credentials() {
         capture_log();
         let server = MockServer::start().await;
-        let echo = |status| ResponseTemplate::new(status).set_body_string(url(&server));
-        respond(&server, echo(500), 1).await;
-        respond(&server, echo(400), 1).await;
-        let rejected = outbound(&server);
-        rejected.post(say("one"));
-        rejected.flush(PATIENT).await;
+        let echo = |status| {
+            ResponseTemplate::new(status).set_body_string(format!("{} {BOT_TOKEN}", url(&server)))
+        };
+        for notice in [say("one"), chat("one")] {
+            server.reset().await;
+            respond(&server, echo(500), 1).await;
+            respond(&server, echo(400), 1).await;
+            let rejected = outbound(&server);
+            rejected.post(notice.clone());
+            rejected.flush(PATIENT).await;
 
-        // Nothing listens on port 1, and the last URL cannot be parsed.
-        for unreachable in [
-            format!("http://127.0.0.1:1/api/webhooks/1/{TOKEN}"),
-            format!("https://127.0.0.1:1/api/webhooks/1/{TOKEN}"),
-            format!("not a url/{TOKEN}"),
-        ] {
-            let outbound = outbound_with(unreachable, quick());
-            outbound.post(say("one"));
-            outbound.flush(Duration::from_millis(50)).await;
+            // Nothing listens on port 1, and the last URL cannot be parsed.
+            for unreachable in [
+                format!("http://127.0.0.1:1/api/webhooks/1/{TOKEN}"),
+                format!("https://127.0.0.1:1/api/webhooks/1/{TOKEN}"),
+                format!("not a url/{TOKEN}"),
+            ] {
+                let destinations = destinations(unreachable.clone(), unreachable);
+                let outbound = outbound_with(destinations, quick());
+                outbound.post(notice.clone());
+                outbound.flush(Duration::from_millis(50)).await;
+            }
         }
+        let unusable = Destinations {
+            bot_token: format!("{BOT_TOKEN}\n"),
+            ..both(&server)
+        };
+        let outbound = outbound_with(unusable, quick());
+        outbound.post(say("one"));
+        outbound.flush(PATIENT).await;
 
         let log = log();
         for expected in ["500", "400", "Connection refused", "builder error"] {
             assert!(log.contains(expected), "no {expected:?} in {log}");
         }
-        assert!(!log.contains(TOKEN), "{log}");
+        for credential in [TOKEN, BOT_TOKEN] {
+            assert!(!log.contains(credential), "{log}");
+        }
     }
 }

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::notice::Notice;
 
 pub use inbound::{GameMessage, run, to_game_message};
-pub use outbound::Outbound;
+pub use outbound::{Destinations, Outbound, bot_url};
 pub use presence::ServerStatus;
 
 const SUPPRESS_NOTIFICATIONS: u32 = 1 << 12;
@@ -15,7 +15,7 @@ const CONTENT_LIMIT: usize = 2000;
 const USERNAME_LIMIT: usize = 80;
 const RESERVED_NAMES: [&str; 2] = ["discord", "clyde"];
 
-/// The webhook request body that posts `notice`.
+/// The request body that posts `notice`.
 pub fn payload(notice: &Notice, avatar_template: &str) -> Value {
     let content = match notice {
         Notice::PlayerChat { name, text, .. } if is_usable_username(name) => text.clone(),

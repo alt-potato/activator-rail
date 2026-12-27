@@ -112,10 +112,10 @@ The same rule applies to `bluemap.command`.
 1. In the channel's settings, under Integrations, create a webhook. Copy its URL into `webhook_url` in `secrets.toml`.
 2. In the [Discord developer portal](https://discord.com/developers/applications), create an application. On its Bot page, copy the token into `bot_token`.
 3. On the same page, enable the **Message Content Intent**.
-4. Under OAuth2, generate an invite URL with the `bot` scope and the View Channels permission, and use it to add the bot to your server. The bot must be able to see the channel.
+4. Under OAuth2, generate an invite URL with the `bot` scope and the View Channels and Send Messages permissions, and use it to add the bot to your server. The bot must be able to see the channel and post in it.
 5. Enable Developer Mode (User Settings, Advanced), right-click the channel, copy its ID into `discord.channel_id`.
 
-The webhook posts to Discord and the bot reads from it, so both must use the same channel.
+The webhook posts player chat, with each player's name and avatar. The bot posts everything else and reads the channel, so both must use the same channel.
 Messages from bots and webhooks are not shown in game.
 
 While the server runs, the bot's status is "Playing Minecraft" with the number of players, such as "3/10 players".
