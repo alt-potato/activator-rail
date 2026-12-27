@@ -95,7 +95,7 @@ The daemon does not start Minecraft when the daemon itself starts. **(call)** Th
 
 A systemd timer runs `activator-rail msg server-restart-if-empty` once a day. **(call)** This needs no scheduler in the driver.
 
-If players are online, the restart is skipped until the next day and a short in-game message says so. If the mod is not connected, the player count is unknown, so the restart is skipped and the command returns an error.
+If players are online, the restart is skipped until the next day and a short message in game and on Discord says so. If the mod is not connected, the player count is unknown, so the restart is skipped and the command returns an error.
 
 ### Host shutdown
 
@@ -143,12 +143,15 @@ Everything else is sent and received through a bot, which needs the message cont
 | `say` | yes |
 | `say-silent` | no |
 | Join, leave, death, advancement | no |
-| Server starting, ready, stopping, stopped, restarting | no |
+| Server starting, ready, stopping, stopped, restarting; scheduled restart skipped | no |
 | Unexpected stop, slow stop **(call)** | yes |
+
+These are the defaults. `discord.notify` in `config.toml` lists the events that notify, except for `say` and `say-silent`, which always do as shown.
 
 Silent messages set Discord's `SUPPRESS_NOTIFICATIONS` flag.
 
 - Player chat uses the player's name and a head avatar from a configurable URL template.
+- Restarts by `server-restart-if-empty` are announced as scheduled, whoever ran it, and can have their own messages.
 - Server events, joins and leaves can each have a list of messages in `config.toml`. One is picked at random, never the same twice in a row if there is another. A blank one sends nothing.
 - Game messages cannot ping anyone, so players cannot trigger `@everyone`. **(call)**
 - Messages from bots and webhooks are ignored, which prevents echo loops.

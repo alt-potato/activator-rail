@@ -14,7 +14,7 @@ pub enum State {
 pub enum Input {
     Start,
     Stop,
-    Restart,
+    Restart { scheduled: bool },
     BridgeHello { ready: bool, stopping: bool },
     Ready,
     StopObserved,
@@ -85,16 +85,22 @@ impl Lifecycle {
                 self.spawn();
                 vec![Spawn, Post(Notice::Starting)]
             }
-            (_, Input::Start) | (Stopped | Stopping { .. }, Input::Stop | Input::Restart) => {
+            (_, Input::Start)
+            | (Stopped | Stopping { .. }, Input::Stop | Input::Restart { .. }) => {
                 return Err(Conflict(self.state));
             }
             (Starting | Running, Input::Stop) => {
                 self.begin_stop(false);
                 vec![RequestStop, Post(Notice::Stopping)]
             }
-            (Starting | Running, Input::Restart) => {
+            (Starting | Running, Input::Restart { scheduled }) => {
                 self.begin_stop(true);
-                vec![RequestStop, Post(Notice::Restarting)]
+                let notice = if scheduled {
+                    Notice::RestartingScheduled
+                } else {
+                    Notice::Restarting
+                };
+                vec![RequestStop, Post(notice)]
             }
             (Starting | Running, Input::StopObserved) => {
                 self.begin_stop(false);
@@ -169,6 +175,16 @@ mod tests {
         stopping: true,
     };
 
+    const RESTART: Input = Input::Restart { scheduled: false };
+
+    #[test]
+    fn scheduled_restarts_are_announced_as_such() {
+        let restart = Input::Restart { scheduled: true };
+        let actions = running().apply(restart).unwrap();
+        let announcement = Action::Post(Notice::RestartingScheduled);
+        assert_eq!(actions, [Action::RequestStop, announcement]);
+    }
+
     fn after(session_exists: bool, inputs: &[Input]) -> Lifecycle {
         let mut lifecycle = Lifecycle::new(session_exists);
         for &input in inputs {
@@ -222,7 +238,7 @@ mod tests {
 
     #[test]
     fn stop_or_restart_while_stopped_conflicts() {
-        for input in [Input::Stop, Input::Restart] {
+        for input in [Input::Stop, RESTART] {
             assert_conflict(
                 &mut Lifecycle::new(false),
                 input,
@@ -255,7 +271,7 @@ mod tests {
 
     #[test]
     fn hello_ready_after_a_start_posts_ready() {
-        let restarted = after(true, &[Input::Restart, Input::Exited]);
+        let restarted = after(true, &[RESTART, Input::Exited]);
         for mut lifecycle in [starting(), restarted] {
             assert_step(
                 &mut lifecycle,
@@ -298,7 +314,7 @@ mod tests {
         for mut lifecycle in [starting(), running()] {
             assert_step(
                 &mut lifecycle,
-                Input::Restart,
+                RESTART,
                 &[Action::RequestStop, Action::Post(Notice::Restarting)],
                 State::Stopping { restart: true },
             );
@@ -362,7 +378,7 @@ mod tests {
     fn slow_stop_posts_once() {
         let mut lifecycle = running();
         for _ in 0..2 {
-            lifecycle.apply(Input::Restart).unwrap();
+            lifecycle.apply(RESTART).unwrap();
             let stopping = State::Stopping { restart: true };
             assert_step(
                 &mut lifecycle,
@@ -379,11 +395,11 @@ mod tests {
     fn stop_or_restart_while_stopping_conflicts() {
         for (first, message) in [
             (Input::Stop, "server is already stopping"),
-            (Input::Restart, "server is already restarting"),
+            (RESTART, "server is already restarting"),
         ] {
             let mut lifecycle = running();
             lifecycle.apply(first).unwrap();
-            for input in [Input::Start, Input::Stop, Input::Restart] {
+            for input in [Input::Start, Input::Stop, RESTART] {
                 assert_conflict(&mut lifecycle, input, message);
             }
         }
@@ -391,7 +407,7 @@ mod tests {
 
     #[test]
     fn hello_from_a_server_that_missed_the_stop_requests_it_again() {
-        for first in [Input::Stop, Input::Restart, Input::StopObserved] {
+        for first in [Input::Stop, RESTART, Input::StopObserved] {
             let mut lifecycle = running();
             lifecycle.apply(first).unwrap();
             lifecycle.apply(Input::StopTimedOut).unwrap();
@@ -409,7 +425,7 @@ mod tests {
 
     #[test]
     fn late_events_do_not_disturb_a_stop() {
-        for first in [Input::Stop, Input::Restart] {
+        for first in [Input::Stop, RESTART] {
             let mut lifecycle = running();
             lifecycle.apply(first).unwrap();
             let state = lifecycle.state();

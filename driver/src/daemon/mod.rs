@@ -148,22 +148,19 @@ impl Daemon {
             let session = Session::new(tmux_label, name).with_limit(timing.tmux_limit);
             Service::new(session, paths.runtime_dir.join(format!("{name}.process")))
         };
+        let show_presence = config.discord.presence;
         Ok(Daemon {
             control_file,
             control,
             bridge,
             events,
-            outbound: Outbound::start(
-                destinations,
-                config.discord.avatar_url,
-                config.discord.messages,
-            ),
+            outbound: Outbound::start(destinations, config.discord),
             server: config.server,
             server_env: vec![("ACTIVATOR_RAIL_BRIDGE".into(), bridge_variable.into())],
             server_service: service(SERVER_SESSION),
             bluemap: config.bluemap,
             bluemap_service: service(BLUEMAP_SESSION),
-            show_presence: config.discord.presence,
+            show_presence,
             timing,
             _lock: lock,
         })

@@ -8,7 +8,8 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::{error, warn};
 
-use super::{Messages, payload};
+use super::payload;
+use crate::config::DiscordConfig;
 use crate::notice::Notice;
 
 const CAPACITY: usize = 200;
@@ -63,8 +64,7 @@ struct Message {
 pub struct Outbound {
     /// Absent if no HTTP client could be built, and then nothing is sent.
     queue: Option<watch::Sender<Queue>>,
-    avatar_template: String,
-    messages: Messages,
+    config: DiscordConfig,
 }
 
 #[derive(Default)]
@@ -104,34 +104,18 @@ impl Timing {
 
 impl Outbound {
     /// Must be called from within a Tokio runtime.
-    pub fn start(
-        destinations: Destinations,
-        avatar_template: String,
-        messages: Messages,
-    ) -> Outbound {
-        Outbound::with_timing(destinations, avatar_template, messages, Timing::default())
+    pub fn start(destinations: Destinations, config: DiscordConfig) -> Outbound {
+        Outbound::with_timing(destinations, config, Timing::default())
     }
 
-    fn with_timing(
-        destinations: Destinations,
-        avatar_template: String,
-        messages: Messages,
-        timing: Timing,
-    ) -> Outbound {
-        Outbound::with_client(
-            Client::builder(),
-            destinations,
-            avatar_template,
-            messages,
-            timing,
-        )
+    fn with_timing(destinations: Destinations, config: DiscordConfig, timing: Timing) -> Outbound {
+        Outbound::with_client(Client::builder(), destinations, config, timing)
     }
 
     fn with_client(
         client: ClientBuilder,
         destinations: Destinations,
-        avatar_template: String,
-        messages: Messages,
+        config: DiscordConfig,
         timing: Timing,
     ) -> Outbound {
         let client = client
@@ -152,11 +136,7 @@ impl Outbound {
                 None
             }
         };
-        Outbound {
-            queue,
-            avatar_template,
-            messages,
-        }
+        Outbound { queue, config }
     }
 
     /// Queues `notice` unless its message is blank, dropping the oldest waiting message if the queue is full.
@@ -164,7 +144,7 @@ impl Outbound {
         let Some(queue) = &self.queue else {
             return;
         };
-        let Some(body) = payload(&notice, &self.avatar_template, &self.messages) else {
+        let Some(body) = payload(&notice, &self.config) else {
             return;
         };
         let message = Message {
@@ -297,7 +277,6 @@ pub(in crate::discord) mod tests {
 
     const TOKEN: &str = "secret-token";
     const BOT_TOKEN: &str = "hidden-bot-token";
-    const AVATARS: &str = "https://avatars.invalid/{uuid}";
     const PATIENT: Duration = Duration::from_secs(10);
 
     fn quick() -> Timing {
@@ -306,6 +285,11 @@ pub(in crate::discord) mod tests {
             max_backoff: Duration::from_millis(5),
             request_timeout: Duration::from_secs(5),
         }
+    }
+
+    fn config(settings: &str) -> DiscordConfig {
+        let required = "channel_id = 42\navatar_url = \"https://avatars.invalid/{uuid}\"";
+        toml::from_str(&format!("{required}\n{settings}")).unwrap()
     }
 
     fn url(server: &MockServer) -> String {
@@ -325,7 +309,7 @@ pub(in crate::discord) mod tests {
     }
 
     fn outbound_with(destinations: Destinations, timing: Timing) -> Outbound {
-        Outbound::with_timing(destinations, AVATARS.into(), Messages::default(), timing)
+        Outbound::with_timing(destinations, config(""), timing)
     }
 
     fn outbound(server: &MockServer) -> Outbound {
@@ -446,8 +430,8 @@ pub(in crate::discord) mod tests {
     async fn blank_messages_are_not_sent() {
         let server = MockServer::start().await;
         accept(&server).await;
-        let messages = toml::from_str("joined = [\"\"]\nstopped = [\" \\n\"]").unwrap();
-        let outbound = Outbound::with_timing(both(&server), AVATARS.into(), messages, quick());
+        let config = config("[messages]\njoined = [\"\"]\nstopped = [\" \\n\"]");
+        let outbound = Outbound::with_timing(both(&server), config, quick());
         outbound.post(Notice::Joined("Steve".into()));
         outbound.post(Notice::Stopped);
         outbound.post(Notice::Left("Steve".into()));
@@ -615,8 +599,7 @@ pub(in crate::discord) mod tests {
         let outbound = Outbound::with_client(
             Client::builder().user_agent("\n"),
             both(&server),
-            AVATARS.into(),
-            Messages::default(),
+            config(""),
             quick(),
         );
         outbound.post(say("one"));

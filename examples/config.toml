@@ -26,14 +26,18 @@ health_url = "http://localhost/maps/overworld/settings.json"
 channel_id = 123456789012345678
 avatar_url = "https://mc-heads.net/avatar/{uuid}"
 presence = true
+# Every other event is posted silently. The README lists them all.
+notify = ["chat", "stopped_unexpectedly", "slow_stop"]
 
 # What the bot says about each event, picked at random. Events left out keep
-# their usual message, and a blank one ("") sends nothing. The other events are
-# stopped, restarting and slow_stop.
+# their usual message, and a blank one ("") sends nothing. The README lists
+# every event.
 # [discord.messages]
 # starting = ["Server is starting", "Rolling out the rails..."]
 # online = ["Server is online", "All aboard!"]
 # stopping = ["Server is stopping", "Last stop, everyone off!"]
+# restarting_scheduled = ["Daily restart, back in a few minutes!"]
+# restart_skipped = ["Restart skipped because players are online"]
 # stopped_unexpectedly = ["Server stopped unexpectedly", "The train has derailed!"]
 # joined = ["{player} joined the game", "{player} hopped on"]
 # left = ["{player} left the game", "{player} got off"]

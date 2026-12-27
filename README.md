@@ -88,6 +88,7 @@ Use absolute paths; `~` and variables are not expanded.
 | `discord.channel_id` | the channel to relay |
 | `discord.avatar_url` | avatar for player messages; `{uuid}` is replaced with the player's UUID |
 | `discord.presence` | whether the bot shows the server's state and player count (default true) |
+| `discord.notify` | which events notify people; see [Notifications](#notifications) |
 | `discord.messages` | what the bot says about server events; see [Messages](#messages) |
 
 ### The server command
@@ -123,8 +124,18 @@ While the server runs, the bot's status is "Playing Minecraft" with the number o
 Otherwise it says that the server is starting, stopping, restarting or down.
 The bot is offline while the driver is not running.
 
-Player chat, `say`, unexpected stops and slow stops notify.
-Joins, leaves, deaths, advancements, other server state changes and `say-silent` are posted as silent messages.
+### Notifications
+
+Player chat, unexpected stops and slow stops notify people; other events are posted as silent messages.
+To choose the events that notify, list them all under `[discord]`, above `[discord.messages]`:
+
+```toml
+notify = ["chat", "stopped_unexpectedly", "slow_stop", "online"]
+```
+
+The events are `chat`, `death`, `advancement` and those listed under [Messages](#messages).
+With `notify = []`, no event notifies.
+`say` always notifies and `say-silent` never does.
 
 ### Messages
 
@@ -136,8 +147,18 @@ starting = ["Server is starting", "Rolling out the rails..."]
 joined = ["{player} joined the game", "{player} hopped on"]
 ```
 
-The events are `starting`, `online`, `stopping`, `stopped`, `restarting`, `stopped_unexpectedly`, `slow_stop`, `joined` and `left`.
-Events left out keep their usual message.
+| Event | When |
+|---|---|
+| `starting`, `online` | the server is starting, or players can join |
+| `stopping`, `stopped` | the server is stopping, or has stopped |
+| `restarting` | `server-restart` restarts the server |
+| `restarting_scheduled` | `server-restart-if-empty` restarts the server, as it does each day |
+| `restart_skipped` | `server-restart-if-empty` does nothing because players are online |
+| `stopped_unexpectedly` | the server ended without being asked to |
+| `slow_stop` | a stop is taking longer than `server.slow_stop_minutes` |
+| `joined`, `left` | a player joins or leaves |
+
+Events left out keep their usual message. `restarting_scheduled` uses the `restarting` messages if left out.
 
 The driver picks a message at random, but not the same one twice in a row if there is another. List a message more than once to make it more likely.
 If it picks a blank message (`""`), it sends nothing, so `stopped = [""]` turns that event's message off. For `stopped_unexpectedly` and `slow_stop`, that includes the notification.
@@ -231,7 +252,7 @@ BlueMap's console is at `tmux -L activator-rail attach -t bluemap`.
 `activator-rail-restart.timer` runs `server-restart-if-empty` at 05:00, in the host's time zone.
 To change the time, edit `~/.config/systemd/user/activator-rail-restart.timer` and run `systemctl --user daemon-reload`.
 
-If players are online, that day's restart is skipped.
+If players are online, that day's restart is skipped, and a message in game and on Discord says so.
 A run missed while the host was off is not made up.
 If the server is stopped or the mod is not connected, nothing is restarted and `activator-rail-restart.service` is marked as failed.
 

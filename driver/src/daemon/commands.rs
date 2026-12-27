@@ -42,7 +42,10 @@ impl Commands<'_> {
             Command::ServerStart => self.request(Input::Start, None).await,
             Command::ServerStop => self.request(Input::Stop, None).await,
             Command::ServerStopAndWait => self.stop_and_wait().await,
-            Command::ServerRestart => self.request(Input::Restart, None).await,
+            Command::ServerRestart => {
+                self.request(Input::Restart { scheduled: false }, None)
+                    .await
+            }
             Command::ServerRestartIfEmpty => self.restart_if_empty().await,
             Command::ServerCommand(command) => {
                 let lines = self.bridge.command(&command).await?;
@@ -78,7 +81,7 @@ impl Commands<'_> {
         answered.await.context(DAEMON_STOPPING)??;
         Ok(match input {
             Input::Start => "server is starting",
-            Input::Restart => "server is restarting",
+            Input::Restart { .. } => "server is restarting",
             _ => "server is stopping",
         }
         .into())
@@ -118,14 +121,16 @@ impl Commands<'_> {
             .await
             .context("cannot tell whether players are online")?;
         if !players.is_empty() {
-            // Whether this can be shown makes no difference to the outcome.
+            self.outbound.post(Notice::RestartSkipped);
+            // Whether this can be shown in game makes no difference to the outcome.
             let _ = self.broadcast("Restart skipped because players are online".into());
             return Ok(format!(
                 "restart skipped, players online: {}",
                 players.join(", ")
             ));
         }
-        self.request(Input::Restart, Some(seen)).await
+        self.request(Input::Restart { scheduled: true }, Some(seen))
+            .await
     }
 
     fn say(&self, text: String, silent: bool) -> String {

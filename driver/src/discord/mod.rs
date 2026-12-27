@@ -5,6 +5,7 @@ mod presence;
 
 use serde_json::{Value, json};
 
+use crate::config::DiscordConfig;
 use crate::notice::Notice;
 
 pub use inbound::{GameMessage, run, to_game_message};
@@ -18,7 +19,8 @@ const USERNAME_LIMIT: usize = 80;
 const RESERVED_NAMES: [&str; 2] = ["discord", "clyde"];
 
 /// The request body that posts `notice`, or `None` if its message is blank.
-pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> Option<Value> {
+pub fn payload(notice: &Notice, config: &DiscordConfig) -> Option<Value> {
+    let messages = &config.messages;
     let content = match notice {
         Notice::PlayerChat { name, text, .. } if is_usable_username(name) => text.clone(),
         Notice::PlayerChat { name, text, .. } => format!("**{}**: {text}", escape_markdown(name)),
@@ -30,6 +32,13 @@ pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> O
         Notice::Stopping => messages.stopping.pick().into(),
         Notice::Stopped => messages.stopped.pick().into(),
         Notice::Restarting => messages.restarting.pick().into(),
+        Notice::RestartingScheduled => messages
+            .restarting_scheduled
+            .as_ref()
+            .unwrap_or(&messages.restarting)
+            .pick()
+            .into(),
+        Notice::RestartSkipped => messages.restart_skipped.pick().into(),
         Notice::StoppedUnexpectedly => messages.stopped_unexpectedly.pick().into(),
         Notice::StopSlow => messages.slow_stop.pick().into(),
         Notice::Say { text, .. } => text.clone(),
@@ -42,12 +51,12 @@ pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> O
         "allowed_mentions": { "parse": [] },
     });
     if let Notice::PlayerChat { name, uuid, .. } = notice {
-        payload["avatar_url"] = avatar_template.replace("{uuid}", uuid).into();
+        payload["avatar_url"] = config.avatar_url.replace("{uuid}", uuid).into();
         if is_usable_username(name) {
             payload["username"] = name.as_str().into();
         }
     }
-    if !notice.notifies() {
+    if !notice.notifies(&config.notify) {
         payload["flags"] = SUPPRESS_NOTIFICATIONS.into();
     }
     Some(payload)
@@ -85,8 +94,15 @@ mod tests {
 
     const AVATARS: &str = "https://avatars.invalid/{uuid}.png";
 
-    fn payload(notice: &Notice, avatar_template: &str) -> Value {
-        super::payload(notice, avatar_template, &Messages::default()).unwrap()
+    fn config(settings: &str) -> DiscordConfig {
+        toml::from_str(&format!(
+            "channel_id = 42\navatar_url = \"{AVATARS}\"\n{settings}"
+        ))
+        .unwrap()
+    }
+
+    fn payload(notice: &Notice) -> Value {
+        super::payload(notice, &config("")).unwrap()
     }
 
     fn chat(name: &str, text: &str) -> Notice {
@@ -116,6 +132,8 @@ mod tests {
             Notice::Stopping,
             Notice::Stopped,
             Notice::Restarting,
+            Notice::RestartingScheduled,
+            Notice::RestartSkipped,
             Notice::StoppedUnexpectedly,
             Notice::StopSlow,
             say("hi", false),
@@ -124,18 +142,18 @@ mod tests {
     }
 
     fn content(notice: Notice) -> String {
-        payload(&notice, AVATARS)["content"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        payload(&notice)["content"].as_str().unwrap().to_string()
     }
 
     #[test]
     fn silent_notices_set_flag_4096() {
-        for notice in every_notice() {
-            let flags = payload(&notice, AVATARS).get("flags").cloned();
-            let expected = (!notice.notifies()).then(|| json!(4096));
-            assert_eq!(flags, expected, "{notice:?}");
+        for settings in ["", "notify = [\"joined\", \"online\"]"] {
+            let config = config(settings);
+            for notice in every_notice() {
+                let payload = super::payload(&notice, &config).unwrap();
+                let expected = (!notice.notifies(&config.notify)).then(|| json!(4096));
+                assert_eq!(payload.get("flags").cloned(), expected, "{notice:?}");
+            }
         }
     }
 
@@ -149,6 +167,11 @@ mod tests {
             (Notice::Stopping, "Server is stopping"),
             (Notice::Stopped, "Server stopped"),
             (Notice::Restarting, "Server is restarting"),
+            (Notice::RestartingScheduled, "Server is restarting"),
+            (
+                Notice::RestartSkipped,
+                "Restart skipped because players are online",
+            ),
             (Notice::StoppedUnexpectedly, "Server stopped unexpectedly"),
             (Notice::StopSlow, "Server is taking a long time to stop"),
         ] {
@@ -158,8 +181,9 @@ mod tests {
 
     #[test]
     fn server_events_use_the_configured_messages() {
-        let messages: Messages = toml::from_str(
+        let config = config(
             r#"
+            [messages]
             starting = ["**1**"]
             online = ["2"]
             stopping = ["3"]
@@ -169,9 +193,10 @@ mod tests {
             slow_stop = ["7"]
             joined = ["_8_ {player}, {player}"]
             left = ["9"]
+            restarting_scheduled = ["10"]
+            restart_skipped = ["11"]
             "#,
-        )
-        .unwrap();
+        );
         for (notice, expected) in [
             (Notice::Starting, "**1**"),
             (Notice::Ready, "2"),
@@ -182,15 +207,24 @@ mod tests {
             (Notice::StopSlow, "7"),
             (Notice::Joined("a_b".into()), r"_8_ a\_b, a\_b"),
             (Notice::Left("a_b".into()), "9"),
+            (Notice::RestartingScheduled, "10"),
+            (Notice::RestartSkipped, "11"),
         ] {
-            let payload = super::payload(&notice, AVATARS, &messages).unwrap();
+            let payload = super::payload(&notice, &config).unwrap();
             assert_eq!(payload["content"], expected, "{notice:?}");
         }
     }
 
     #[test]
+    fn scheduled_restarts_use_the_restart_messages_unless_they_have_their_own() {
+        let config = config("[messages]\nrestarting = [\"Back soon\"]");
+        let payload = super::payload(&Notice::RestartingScheduled, &config).unwrap();
+        assert_eq!(payload["content"], "Back soon");
+    }
+
+    #[test]
     fn chat_uses_player_name_and_avatar() {
-        let payload = payload(&chat("Steve", "_hi_ **all**"), AVATARS);
+        let payload = payload(&chat("Steve", "_hi_ **all**"));
         assert_eq!(payload["username"], "Steve");
         assert_eq!(
             payload["avatar_url"],
@@ -207,7 +241,7 @@ mod tests {
     #[test]
     fn no_payload_allows_mentions() {
         for notice in every_notice() {
-            let payload = payload(&notice, AVATARS);
+            let payload = payload(&notice);
             assert_eq!(payload["allowed_mentions"], json!({ "parse": [] }));
         }
     }
@@ -215,7 +249,7 @@ mod tests {
     #[test]
     fn reserved_names_move_into_content() {
         for name in ["DiscordFan", "xXclydeXx"] {
-            let payload = payload(&chat(name, "hi"), AVATARS);
+            let payload = payload(&chat(name, "hi"));
             assert_eq!(payload.get("username"), None);
             assert_eq!(payload["content"], format!("**{name}**: hi"));
         }
@@ -225,14 +259,11 @@ mod tests {
     #[test]
     fn names_discord_cannot_use_move_into_content() {
         for name in [String::new(), "a".repeat(81)] {
-            let payload = payload(&chat(&name, "hi"), AVATARS);
+            let payload = payload(&chat(&name, "hi"));
             assert_eq!(payload.get("username"), None, "{name:?}");
         }
         let longest = "a".repeat(80);
-        assert_eq!(
-            payload(&chat(&longest, "hi"), AVATARS)["username"],
-            longest.as_str()
-        );
+        assert_eq!(payload(&chat(&longest, "hi"))["username"], longest.as_str());
     }
 
     #[test]

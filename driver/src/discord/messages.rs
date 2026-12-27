@@ -13,6 +13,9 @@ pub struct Messages {
     pub stopping: Choices,
     pub stopped: Choices,
     pub restarting: Choices,
+    /// Defaults to `restarting`.
+    pub restarting_scheduled: Option<Choices>,
+    pub restart_skipped: Choices,
     pub stopped_unexpectedly: Choices,
     pub slow_stop: Choices,
     pub joined: Choices,
@@ -27,6 +30,8 @@ impl Default for Messages {
             stopping: Choices::one("Server is stopping"),
             stopped: Choices::one("Server stopped"),
             restarting: Choices::one("Server is restarting"),
+            restarting_scheduled: None,
+            restart_skipped: Choices::one("Restart skipped because players are online"),
             stopped_unexpectedly: Choices::one("Server stopped unexpectedly"),
             slow_stop: Choices::one("Server is taking a long time to stop"),
             joined: Choices::one("{player} joined the game"),

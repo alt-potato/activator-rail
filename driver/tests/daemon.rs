@@ -14,6 +14,7 @@ use activator_rail::control;
 use activator_rail::daemon::{Daemon, DiscordInbound, Timing, termination};
 use activator_rail::discord::{Destinations, GameMessage, Messages, ServerStatus};
 use activator_rail::lifecycle::State;
+use activator_rail::notice::Event;
 use activator_rail::protocol::PlayerCount;
 use activator_rail::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
 use common::{DEADLINE, Tmux, command, wait_for_file};
@@ -107,7 +108,11 @@ impl World {
                 channel_id: 42,
                 avatar_url: "https://avatars.invalid/{uuid}".into(),
                 presence: self.presence,
-                messages: Messages::default(),
+                notify: vec![Event::Chat, Event::StoppedUnexpectedly, Event::SlowStop],
+                messages: Messages {
+                    restarting_scheduled: Some(vec!["Daily restart".into()].try_into().unwrap()),
+                    ..Messages::default()
+                },
             },
         };
         let timing = Timing {
@@ -571,6 +576,7 @@ async fn restart_if_empty_restarts_an_empty_server() {
         "server is restarting"
     );
     assert_eq!(server.receive().await, json!({"type": "stop"}));
+    world.posts_become(&[("Daily restart", SILENT)]).await;
 }
 
 #[tokio::test]
@@ -592,7 +598,12 @@ async fn restart_if_empty_skips_when_players_are_online() {
     assert_eq!(world.status("server:").await, "running");
     // A later message would come after anything the restart had posted.
     world.ok("say done").await;
-    world.posts_become(&[("done", NOTIFYING)]).await;
+    world
+        .posts_become(&[
+            ("Restart skipped because players are online", SILENT),
+            ("done", NOTIFYING),
+        ])
+        .await;
 }
 
 #[tokio::test]

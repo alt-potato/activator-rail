@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
 use crate::discord::Messages;
+use crate::notice::Event;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,12 +42,18 @@ pub struct DiscordConfig {
     pub avatar_url: String,
     #[serde(default = "default_presence")]
     pub presence: bool,
+    #[serde(default = "default_notify")]
+    pub notify: Vec<Event>,
     #[serde(default)]
     pub messages: Messages,
 }
 
 fn default_presence() -> bool {
     true
+}
+
+fn default_notify() -> Vec<Event> {
+    vec![Event::Chat, Event::StoppedUnexpectedly, Event::SlowStop]
 }
 
 fn default_slow_stop_minutes() -> u64 {
@@ -125,7 +132,10 @@ fn line_number(text: &str, error: &toml::de::Error) -> usize {
 /// The error's message, which may name a key, but without the value that some messages quote.
 fn reason(error: &toml::de::Error) -> String {
     let message = error.message();
-    if !message.starts_with("invalid type: ") && !message.starts_with("invalid value: ") {
+    let quotes_value = ["invalid type: ", "invalid value: ", "unknown variant "]
+        .iter()
+        .any(|start| message.starts_with(start));
+    if !quotes_value {
         return message.into();
     }
     match message.rsplit_once(", expected ") {
@@ -244,6 +254,24 @@ mod tests {
         assert!(load_config(&without).unwrap().discord.presence);
         let off = EXAMPLE.replace("presence = true", "presence = false");
         assert!(!load_config(&off).unwrap().discord.presence);
+    }
+
+    #[test]
+    fn notifying_events_can_be_chosen() {
+        let usual = "notify = [\"chat\", \"stopped_unexpectedly\", \"slow_stop\"]\n";
+        let notify = |line: &str| {
+            assert!(EXAMPLE.contains(usual));
+            load_config(&EXAMPLE.replace(usual, line)).map(|config| config.discord.notify)
+        };
+        assert_eq!(notify("").unwrap(), notify(usual).unwrap());
+        assert_eq!(notify("notify = []\n").unwrap(), []);
+        assert_eq!(
+            notify("notify = [\"online\", \"restart_skipped\"]\n").unwrap(),
+            [Event::Online, Event::RestartSkipped]
+        );
+        let error = format!("{:#}", notify("notify = [\"hunter2\"]\n").unwrap_err());
+        assert!(error.contains("expected one of `chat`"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]
