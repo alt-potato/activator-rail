@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 use crate::bridge::Bridge;
 use crate::config::{BlueMapConfig, Config, Paths, Secrets, ServerConfig};
 use crate::control;
-use crate::discord::{self, GameMessage, Outbound};
+use crate::discord::{self, GameMessage, Outbound, ServerStatus};
 use crate::protocol::{FromMod, ToMod};
 use crate::session::{BLUEMAP_SESSION, SERVER_SESSION, Session, TMUX_LIMIT};
 use crate::socket::{self, SocketFile};
@@ -54,10 +54,12 @@ impl Default for Timing {
     }
 }
 
-/// What the receiving side of Discord provides.
+/// What the receiving side of Discord provides, and what it is to show.
 pub struct DiscordInbound {
     pub messages: mpsc::Receiver<GameMessage>,
     pub connected: watch::Receiver<bool>,
+    /// Stays `None` if the configuration turns presence off.
+    pub shown: watch::Sender<Option<ServerStatus>>,
 }
 
 /// A daemon that holds the lock and listens on both sockets.
@@ -73,6 +75,7 @@ pub struct Daemon {
     server_service: Service,
     bluemap: BlueMapConfig,
     bluemap_service: Service,
+    show_presence: bool,
     timing: Timing,
     _lock: File,
 }
@@ -90,16 +93,19 @@ pub async fn run(config: Config, secrets: Secrets, paths: Paths, tmux_label: &st
     )?;
     let (messages, received) = mpsc::channel(CHANNEL_CAPACITY);
     let (connected, is_connected) = watch::channel(false);
+    let shown = watch::Sender::new(None);
     // Needs a task of its own, as it counts how often it is polled.
     tokio::spawn(discord::run(
         secrets.bot_token,
         channel_id,
         messages,
         connected,
+        shown.subscribe(),
     ));
     let inbound = DiscordInbound {
         messages: received,
         connected: is_connected,
+        shown,
     };
     daemon.serve(inbound, shutdown).await;
     Ok(())
@@ -149,6 +155,7 @@ impl Daemon {
             server_service: service(SERVER_SESSION),
             bluemap: config.bluemap,
             bluemap_service: service(BLUEMAP_SESSION),
+            show_presence: config.discord.presence,
             timing,
             _lock: lock,
         })
@@ -181,6 +188,7 @@ impl Daemon {
             &self.outbound,
             self.timing,
         );
+        let showing = show(supervisor.status(), inbound.shown, self.show_presence);
         let commands = Commands {
             bridge: &self.bridge,
             outbound: &self.outbound,
@@ -197,7 +205,7 @@ impl Daemon {
         // Everything but the supervisor can be interrupted at any point.
         tokio::select! {
             () = supervisor.run(self.events, received, shutdown) => {}
-            _ = async { tokio::join!(answering, relay(inbound.messages, &self.bridge)) } => {}
+            _ = async { tokio::join!(answering, relay(inbound.messages, &self.bridge), showing) } => {}
         }
 
         info!("stopping, the server and BlueMap are left as they are");
@@ -229,6 +237,24 @@ async fn adopt(service: &mut Service, name: &str, retry_delay: Duration) -> bool
             Err(error) => warn!("cannot tell whether {name} is running: {error:#}"),
         }
         sleep(retry_delay).await;
+    }
+}
+
+/// Has the bot show what the supervisor knows, if it is to show anything.
+async fn show(
+    mut status: watch::Receiver<ServerStatus>,
+    shown: watch::Sender<Option<ServerStatus>>,
+    enabled: bool,
+) {
+    if !enabled {
+        return;
+    }
+    loop {
+        let current = *status.borrow_and_update();
+        shown.send_replace(Some(current));
+        if status.changed().await.is_err() {
+            return;
+        }
     }
 }
 

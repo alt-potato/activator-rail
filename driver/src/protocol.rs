@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PlayerCount {
+    pub online: i32,
+    pub max: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromMod {
@@ -11,8 +17,12 @@ pub enum FromMod {
         version: u32,
         ready: bool,
         stopping: bool,
+        /// Missing before the server is ready, and from older mods.
+        players: Option<PlayerCount>,
     },
     Ready,
+    /// Sent whenever either number has changed.
+    PlayerCount(PlayerCount),
     Chat {
         name: String,
         uuid: String,
@@ -68,10 +78,24 @@ mod tests {
                     version: 1,
                     ready: true,
                     stopping: false,
+                    players: None,
                 },
                 r#"{"type":"hello","version":1,"ready":true,"stopping":false}"#,
             ),
+            (
+                FromMod::Hello {
+                    version: 1,
+                    ready: true,
+                    stopping: false,
+                    players: Some(PlayerCount { online: 3, max: 10 }),
+                },
+                r#"{"type":"hello","version":1,"ready":true,"stopping":false,"players":{"online":3,"max":10}}"#,
+            ),
             (FromMod::Ready, r#"{"type":"ready"}"#),
+            (
+                FromMod::PlayerCount(PlayerCount { online: 3, max: 10 }),
+                r#"{"type":"player_count","online":3,"max":10}"#,
+            ),
             (
                 FromMod::Chat {
                     name: "Steve".into(),

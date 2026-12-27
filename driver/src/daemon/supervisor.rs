@@ -10,7 +10,7 @@ use super::Timing;
 use super::service::{Presence, Service, SpawnError};
 use crate::bridge::{Bridge, BridgeStatus};
 use crate::config::ServerConfig;
-use crate::discord::Outbound;
+use crate::discord::{Outbound, ServerStatus};
 use crate::lifecycle::{Action, Input, Lifecycle, State};
 use crate::notice::Notice;
 use crate::protocol::{FromMod, ToMod};
@@ -54,6 +54,8 @@ struct Stop {
 pub struct Supervisor<'a> {
     lifecycle: Lifecycle,
     state: watch::Sender<State>,
+    // Apart from the state, whose watchers must not wake for a player.
+    status: watch::Sender<ServerStatus>,
     console_lost: watch::Sender<bool>,
     stop: Option<Stop>,
     config: ServerConfig,
@@ -77,6 +79,10 @@ impl<'a> Supervisor<'a> {
         let lifecycle = Lifecycle::new(adopted);
         Supervisor {
             state: watch::Sender::new(lifecycle.state()),
+            status: watch::Sender::new(ServerStatus {
+                state: lifecycle.state(),
+                players: None,
+            }),
             console_lost: watch::Sender::new(false),
             lifecycle,
             stop: None,
@@ -91,6 +97,11 @@ impl<'a> Supervisor<'a> {
 
     pub fn state(&self) -> watch::Receiver<State> {
         self.state.subscribe()
+    }
+
+    /// The state together with the player count.
+    pub fn status(&self) -> watch::Receiver<ServerStatus> {
+        self.status.subscribe()
     }
 
     /// Whether the server process has outlived its tmux session.
@@ -163,8 +174,19 @@ impl<'a> Supervisor<'a> {
     async fn observe(&mut self, event: FromMod) {
         let input = match event {
             FromMod::Hello {
-                ready, stopping, ..
-            } => Input::BridgeHello { ready, stopping },
+                ready,
+                stopping,
+                players,
+                ..
+            } => {
+                self.status.send_modify(|status| status.players = players);
+                Input::BridgeHello { ready, stopping }
+            }
+            FromMod::PlayerCount(count) => {
+                self.status
+                    .send_modify(|status| status.players = Some(count));
+                return;
+            }
             FromMod::Ready => Input::Ready,
             FromMod::StopRequested => Input::StopObserved,
             FromMod::Chat { name, uuid, text } => {
@@ -289,6 +311,12 @@ impl<'a> Supervisor<'a> {
         });
         if changed {
             info!("the server is {state}");
+            self.status.send_modify(|status| {
+                status.state = state;
+                if matches!(state, State::Stopped | State::Starting) {
+                    status.players = None;
+                }
+            });
             self.stop = matches!(state, State::Stopping { .. }).then(|| Stop {
                 since: Instant::now(),
                 disconnected_since: None,

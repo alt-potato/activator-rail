@@ -1,5 +1,6 @@
 mod inbound;
 mod outbound;
+mod presence;
 
 use serde_json::{Value, json};
 
@@ -7,6 +8,7 @@ use crate::notice::Notice;
 
 pub use inbound::{GameMessage, run, to_game_message};
 pub use outbound::Outbound;
+pub use presence::ServerStatus;
 
 const SUPPRESS_NOTIFICATIONS: u32 = 1 << 12;
 const CONTENT_LIMIT: usize = 2000;

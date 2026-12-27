@@ -16,6 +16,7 @@ public final class ActivatorRailBridge {
     private final String socket = System.getenv(SOCKET_VARIABLE);
     private volatile boolean ready;
     private volatile boolean stopping;
+    private volatile PlayerCount players;
     private BridgeClient client;
 
     public ActivatorRailBridge() {
@@ -31,7 +32,7 @@ public final class ActivatorRailBridge {
         GameActions actions = new GameActions(server, this);
         client = new BridgeClient(Path.of(socket), () -> {
             actions.forgetRequests();
-            return Messages.hello(ready, stopping);
+            return Messages.hello(ready, stopping, players);
         }, message -> Messages.dispatch(message, actions));
         MinecraftForge.EVENT_BUS.register(new GameEvents(this, actions));
         client.start();
@@ -39,6 +40,15 @@ public final class ActivatorRailBridge {
 
     void send(JsonObject message) {
         client.send(message);
+    }
+
+    /** Tells the driver if the count has changed. Called on the server thread only. */
+    void reportPlayers(PlayerCount count) {
+        if (!count.equals(players)) {
+            // Before sending, so that a connection made meanwhile starts with it.
+            players = count;
+            send(Messages.playerCount(count));
+        }
     }
 
     /** Disconnects from the driver for good, once what is queued has been sent. */

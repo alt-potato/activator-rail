@@ -115,8 +115,9 @@ Newline-delimited JSON over a Unix socket.
 
 | Direction | Message | Contents |
 |---|---|---|
-| mod to driver | `hello` | protocol version, whether the server is ready, whether it is stopping |
+| mod to driver | `hello` | protocol version, whether the server is ready, whether it is stopping, player count and maximum (once ready) |
 | mod to driver | `ready` | none |
+| mod to driver | `player_count` | players online and maximum, sent when either changes |
 | mod to driver | `chat` | player name, UUID, text |
 | mod to driver | `join`, `leave` | player name |
 | mod to driver | `death`, `advancement` | rendered text |
@@ -151,6 +152,7 @@ Silent messages set Discord's `SUPPRESS_NOTIFICATIONS` flag.
 - Messages from bots and webhooks are ignored, which prevents echo loops.
 - Discord messages appear in game with the author's display name. Line breaks become spaces, and attachments appear as links.
 - Outgoing messages keep their order, obey rate limits and are retried on temporary failures. The queue is bounded and drops the oldest message when full.
+- The bot's presence shows the server's state and player count. Changes are sent at most every 5 seconds, and again for each new gateway session. Discord ignores `details` from bots, so the count is in `state`.
 - On shutdown, the driver spends a few seconds sending what is queued.
 
 A Discord outage never blocks server management.

@@ -87,6 +87,7 @@ Use absolute paths; `~` and variables are not expanded.
 | `bluemap.health_url` | a map URL that `status` requests |
 | `discord.channel_id` | the channel to relay |
 | `discord.avatar_url` | avatar for player messages; `{uuid}` is replaced with the player's UUID |
+| `discord.presence` | whether the bot shows the server's state and player count (default true) |
 
 ### The server command
 
@@ -116,6 +117,10 @@ The same rule applies to `bluemap.command`.
 
 The webhook posts to Discord and the bot reads from it, so both must use the same channel.
 Messages from bots and webhooks are not shown in game.
+
+While the server runs, the bot's status is "Playing Minecraft" with the number of players, such as "3/10 players".
+Otherwise it says that the server is starting, stopping, restarting or down.
+The bot is offline while the driver is not running.
 
 Player chat, `say`, unexpected stops and slow stops notify.
 Joins, leaves, deaths, advancements, other server state changes and `say-silent` are posted as silent messages.

@@ -458,7 +458,8 @@ mod tests {
             FromMod::Hello {
                 version: 1,
                 ready: true,
-                stopping: false
+                stopping: false,
+                players: None,
             }
         );
         assert_eq!(setup.event().await, join("Steve"));

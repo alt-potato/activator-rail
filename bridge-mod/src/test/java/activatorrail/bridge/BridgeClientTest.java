@@ -44,7 +44,7 @@ class BridgeClientTest {
     @BeforeEach
     void createClient() {
         socket = directory.resolve("bridge.sock");
-        client = new BridgeClient(socket, () -> Messages.hello(false, false), received::add);
+        client = new BridgeClient(socket, () -> Messages.hello(false, false, null), received::add);
     }
 
     @AfterEach
@@ -141,7 +141,7 @@ class BridgeClientTest {
 
     @Test
     void invalidMessagesAndFailingHandlersKeepTheConnection() throws Exception {
-        client = new BridgeClient(socket, () -> Messages.hello(false, false), message -> {
+        client = new BridgeClient(socket, () -> Messages.hello(false, false, null), message -> {
             received.add(message);
             throw new IllegalArgumentException("unusable");
         });

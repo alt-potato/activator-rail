@@ -31,12 +31,19 @@ final class Messages {
     private Messages() {
     }
 
-    static JsonObject hello(boolean ready, boolean stopping) {
+    static JsonObject hello(boolean ready, boolean stopping, @Nullable PlayerCount players) {
         JsonObject message = message("hello");
         message.addProperty("version", PROTOCOL_VERSION);
         message.addProperty("ready", ready);
         message.addProperty("stopping", stopping);
+        if (players != null) {
+            message.add("players", withCount(new JsonObject(), players));
+        }
         return message;
+    }
+
+    static JsonObject playerCount(PlayerCount players) {
+        return withCount(message("player_count"), players);
     }
 
     static JsonObject ready() {
@@ -105,6 +112,12 @@ final class Messages {
             case "stop" -> handler.stop();
             default -> LOGGER.debug("Ignoring a message of unknown type {}", type);
         }
+    }
+
+    private static JsonObject withCount(JsonObject message, PlayerCount players) {
+        message.addProperty("online", players.online());
+        message.addProperty("max", players.max());
+        return message;
     }
 
     private static JsonElement required(JsonObject message, String field) {

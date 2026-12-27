@@ -13,7 +13,12 @@ class MessagesTest {
     @Test
     void messagesMatchTheDocumentedJson() {
         assertJson("""
-            {"type":"hello","version":1,"ready":true,"stopping":false}""", Messages.hello(true, false));
+            {"type":"hello","version":1,"ready":true,"stopping":false}""", Messages.hello(true, false, null));
+        assertJson("""
+            {"type":"hello","version":1,"ready":true,"stopping":false,"players":{"online":3,"max":10}}""",
+            Messages.hello(true, false, new PlayerCount(3, 10)));
+        assertJson("""
+            {"type":"player_count","online":3,"max":10}""", Messages.playerCount(new PlayerCount(3, 10)));
         assertJson("""
             {"type":"ready"}""", Messages.ready());
         assertJson("""

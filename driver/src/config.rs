@@ -37,6 +37,12 @@ pub struct BlueMapConfig {
 pub struct DiscordConfig {
     pub channel_id: u64,
     pub avatar_url: String,
+    #[serde(default = "default_presence")]
+    pub presence: bool,
+}
+
+fn default_presence() -> bool {
+    true
 }
 
 fn default_slow_stop_minutes() -> u64 {
@@ -225,6 +231,15 @@ mod tests {
         let without = EXAMPLE.replace("slow_stop_minutes = 5\n", "");
         assert_ne!(without, EXAMPLE);
         assert_eq!(load_config(&without).unwrap().server.slow_stop_minutes, 5);
+    }
+
+    #[test]
+    fn presence_is_shown_unless_turned_off() {
+        let without = EXAMPLE.replace("presence = true\n", "");
+        assert_ne!(without, EXAMPLE);
+        assert!(load_config(&without).unwrap().discord.presence);
+        let off = EXAMPLE.replace("presence = true", "presence = false");
+        assert!(!load_config(&off).unwrap().discord.presence);
     }
 
     #[test]

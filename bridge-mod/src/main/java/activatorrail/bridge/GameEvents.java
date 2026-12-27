@@ -5,6 +5,7 @@ import com.mojang.brigadier.context.ParsedCommandNode;
 import java.util.List;
 import net.minecraft.advancements.DisplayInfo;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.GameRules;
@@ -12,6 +13,8 @@ import net.minecraft.world.scores.Team;
 import net.minecraftforge.common.util.FakePlayer;
 import net.minecraftforge.event.CommandEvent;
 import net.minecraftforge.event.ServerChatEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.TickEvent.ServerTickEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.player.AdvancementEvent.AdvancementEarnEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent.PlayerLoggedInEvent;
@@ -24,6 +27,8 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 
 /** Reports what happens in the game to the driver. */
 public final class GameEvents {
+    private static final int PLAYER_COUNT_INTERVAL_TICKS = 20;
+
     private final ActivatorRailBridge bridge;
     private final GameActions actions;
 
@@ -34,8 +39,23 @@ public final class GameEvents {
 
     @SubscribeEvent
     public void onServerStarted(ServerStartedEvent event) {
+        reportPlayers(event.getServer());
         bridge.markReady();
         bridge.send(Messages.ready());
+    }
+
+    /** Counts regularly, as a player who is leaving is still listed during the event. */
+    @SubscribeEvent
+    public void onServerTick(ServerTickEvent event) {
+        if (event.phase == TickEvent.Phase.END
+            && event.getServer().getTickCount() % PLAYER_COUNT_INTERVAL_TICKS == 0) {
+            reportPlayers(event.getServer());
+        }
+    }
+
+    private void reportPlayers(MinecraftServer server) {
+        int online = (int) server.getPlayerList().getPlayers().stream().filter(GameEvents::isRealPlayer).count();
+        bridge.reportPlayers(new PlayerCount(online, server.getPlayerList().getMaxPlayers()));
     }
 
     @SubscribeEvent

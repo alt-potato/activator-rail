@@ -17,6 +17,8 @@ use twilight_model::channel::Message;
 use twilight_model::channel::message::{Mention, MessageType};
 use twilight_model::gateway::CloseCode;
 
+use super::presence::{Announcer, ServerStatus, presence};
+
 const TEXT_LIMIT: usize = 512;
 // A connection attempt takes a handful. One that takes more is taken to be a
 // series of connections, each lost before the shard could be seen connected.
@@ -131,11 +133,13 @@ fn clean(text: &str) -> String {
 
 /// Receives the channel's messages until Discord refuses the connection.
 /// `connected` tells whether messages are arriving at the moment.
+/// The bot shows `status` for as long as it is connected.
 pub async fn run(
     token: String,
     channel_id: u64,
     messages: mpsc::Sender<GameMessage>,
     connected: watch::Sender<bool>,
+    status: watch::Receiver<Option<ServerStatus>>,
 ) {
     let config = match new_config(token) {
         Ok(config) => config,
@@ -145,7 +149,9 @@ pub async fn run(
             return;
         }
     };
-    receive(config, Delays::default(), channel_id, messages, connected).await;
+    let delays = Delays::default();
+    let announcer = Announcer::new(status);
+    receive(config, delays, channel_id, messages, connected, announcer).await;
 }
 
 /// How long to wait before reconnecting.
@@ -181,12 +187,20 @@ async fn receive(
     channel_id: u64,
     messages: mpsc::Sender<GameMessage>,
     connected: watch::Sender<bool>,
+    mut announcer: Announcer,
 ) {
     let mut delay = delays.first;
     let mut resumed = config.clone();
     loop {
         let mut shard = Shard::with_config(ShardId::ONE, resumed);
-        let end = follow(&mut shard, channel_id, &messages, &connected).await;
+        let end = follow(
+            &mut shard,
+            channel_id,
+            &messages,
+            &connected,
+            &mut announcer,
+        )
+        .await;
         connected.send_replace(false);
         let (cause, was_ready) = match end {
             End::Refused(cause) => {
@@ -230,6 +244,7 @@ async fn follow(
     channel_id: u64,
     messages: &mpsc::Sender<GameMessage>,
     connected: &watch::Sender<bool>,
+    announcer: &mut Announcer,
 ) -> End {
     let wanted = EventTypeFlags::READY | EventTypeFlags::RESUMED | EventTypeFlags::MESSAGE_CREATE;
     // A shard is disconnected both before its connection and after losing it.
@@ -238,7 +253,7 @@ async fn follow(
     let mut was_ready = false;
     loop {
         // Without a close frame, the shard starts over without yielding anything.
-        let item = poll_fn(|context| {
+        let next_item = poll_fn(|context| {
             let polled = Pin::new(&mut shard.next_event(wanted)).poll(context);
             let disconnected = matches!(shard.state(), ShardState::Disconnected { .. });
             reached |= !disconnected;
@@ -249,8 +264,15 @@ async fn follow(
                 }
             }
             polled.map(Some)
-        })
-        .await;
+        });
+        let item = tokio::select! {
+            item = next_item => item,
+            // Before the shard is ready, this would add to its polls.
+            status = announcer.next(), if was_ready => {
+                shard.command(&presence(&status));
+                continue;
+            }
+        };
         let lost = |cause: String| End::Lost { cause, was_ready };
         match item {
             None => return lost("the connection ended".into()),
@@ -264,7 +286,10 @@ async fn follow(
                 };
             }
             Some(Some(Ok(event))) => {
-                was_ready |= matches!(event, Event::Ready(_) | Event::Resumed);
+                if matches!(event, Event::Ready(_) | Event::Resumed) {
+                    was_ready = true;
+                    announcer.start_session();
+                }
                 handle(event, channel_id, messages, connected);
             }
             // The error's text quotes the whole event, messages included.
@@ -336,6 +361,8 @@ mod tests {
 
     use super::*;
     use crate::discord::outbound::tests::{capture_log, log};
+    use crate::lifecycle::State;
+    use crate::protocol::PlayerCount;
 
     const CHANNEL: u64 = 42;
     const TOKEN: &str = "secret-token";
@@ -636,13 +663,7 @@ mod tests {
                 json!({ "op": 10, "d": { "heartbeat_interval": 45_000 } }),
             )
             .await;
-            loop {
-                let frame = socket.next().await.unwrap().unwrap();
-                let payload: Value = serde_json::from_str(frame.as_text().unwrap()).unwrap();
-                if payload["op"] != 1 {
-                    break payload;
-                }
-            }
+            receive_payload(socket).await
         }
 
         /// Accepts a connection and starts a session on it.
@@ -687,6 +708,69 @@ mod tests {
         while let Some(Ok(_)) = socket.next().await {}
     }
 
+    /// An announcer with nothing to say.
+    fn silent() -> Announcer {
+        Announcer::new(watch::Sender::new(None).subscribe())
+    }
+
+    /// The next payload that is not a heartbeat.
+    async fn receive_payload(socket: &mut Socket) -> Value {
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            let payload: Value = serde_json::from_str(frame.as_text().unwrap()).unwrap();
+            if payload["op"] != 1 {
+                break payload;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_servers_status_is_shown_and_shown_again_after_reconnecting() {
+        let gateway = Gateway::bind().await;
+        let (messages, _received) = mpsc::channel(1);
+        let running = |online| {
+            Some(ServerStatus {
+                state: State::Running,
+                players: Some(PlayerCount { online, max: 10 }),
+            })
+        };
+        let statuses = watch::Sender::new(running(1));
+        let delays = Delays {
+            first: FIRST_DELAY,
+            max: MAX_DELAY,
+        };
+        let receiving = receive(
+            gateway.config(),
+            delays,
+            CHANNEL,
+            messages,
+            watch::Sender::new(false),
+            Announcer::new(statuses.subscribe()),
+        );
+        let serving = async {
+            let (mut socket, _) = gateway.start_session().await;
+            let shown = receive_payload(&mut socket).await;
+            assert_eq!(shown["op"], 3);
+            assert_eq!(shown["d"]["activities"][0]["state"], "1/10 players");
+            close(socket, 4000).await;
+
+            // Changes made while disconnected are caught up on.
+            statuses.send_replace(running(2));
+            let mut socket = gateway.accept().await;
+            assert_eq!(gateway.greet(&mut socket).await["op"], 6);
+            dispatch(&mut socket, 2, "RESUMED", json!({})).await;
+            let shown = receive_payload(&mut socket).await;
+            assert_eq!(shown["d"]["activities"][0]["state"], "2/10 players");
+        };
+        let all = async {
+            tokio::select! {
+                () = serving => {}
+                () = receiving => panic!("receiving ended"),
+            }
+        };
+        timeout(Duration::from_secs(10), all).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_refusal_ends_receiving_and_is_logged() {
         capture_log();
@@ -705,6 +789,7 @@ mod tests {
                 CHANNEL,
                 messages,
                 connected.clone(),
+                silent(),
             );
             let (closing, watched) = oneshot::channel::<()>();
             let serving = async {
@@ -773,6 +858,7 @@ mod tests {
             CHANNEL,
             messages,
             connected.clone(),
+            silent(),
         );
         let (seen_up, mut up) = mpsc::channel(1);
         let serving = async {
@@ -881,6 +967,7 @@ mod tests {
             CHANNEL,
             messages,
             connected.clone(),
+            silent(),
         );
         let mut connections = 0;
         let serving = async {
@@ -925,7 +1012,13 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(run(TOKEN.into(), CHANNEL, messages, connected.clone()));
+            runtime.block_on(run(
+                TOKEN.into(),
+                CHANNEL,
+                messages,
+                connected.clone(),
+                watch::Sender::new(None).subscribe(),
+            ));
             assert!(!*connected.borrow());
             return;
         }

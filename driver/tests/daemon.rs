@@ -12,7 +12,9 @@ use std::time::Duration;
 use activator_rail::config::{BlueMapConfig, Config, DiscordConfig, Paths, ServerConfig};
 use activator_rail::control;
 use activator_rail::daemon::{Daemon, DiscordInbound, Timing, termination};
-use activator_rail::discord::GameMessage;
+use activator_rail::discord::{GameMessage, ServerStatus};
+use activator_rail::lifecycle::State;
+use activator_rail::protocol::PlayerCount;
 use activator_rail::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
 use common::{DEADLINE, Tmux, command, wait_for_file};
 use nix::sys::signal::{Signal, kill, raise};
@@ -53,6 +55,7 @@ struct World {
     server_directory: PathBuf,
     slow_stop_minutes: u64,
     map_url: String,
+    presence: bool,
     reconnect_limit: Duration,
     tmux_limit: Duration,
 }
@@ -73,6 +76,7 @@ impl World {
             web,
             server_directory,
             slow_stop_minutes: 5,
+            presence: true,
             reconnect_limit: Duration::from_secs(30),
             tmux_limit: Duration::from_secs(30),
         };
@@ -102,6 +106,7 @@ impl World {
             discord: DiscordConfig {
                 channel_id: 42,
                 avatar_url: "https://avatars.invalid/{uuid}".into(),
+                presence: self.presence,
             },
         };
         let timing = Timing {
@@ -125,13 +130,16 @@ impl World {
     fn daemon_until(&self, shutdown: impl Future<Output = ()> + Send + 'static) -> Running {
         let (messages, received) = mpsc::channel(8);
         let (connected, is_connected) = watch::channel(false);
+        let shown = watch::Sender::new(None);
         let inbound = DiscordInbound {
             messages: received,
             connected: is_connected,
+            shown: shown.clone(),
         };
         Running {
             messages,
             connected,
+            shown: shown.subscribe(),
             stop: None,
             task: tokio::spawn(self.open().unwrap().serve(inbound, shutdown)),
         }
@@ -298,6 +306,7 @@ impl Drop for HungTmux {
 struct Running {
     messages: mpsc::Sender<GameMessage>,
     connected: watch::Sender<bool>,
+    shown: watch::Receiver<Option<ServerStatus>>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -306,6 +315,14 @@ impl Running {
     fn stopped_by(mut self, stop: oneshot::Sender<()>) -> Running {
         self.stop = Some(stop);
         self
+    }
+
+    /// Waits until Discord is to show `state`, with `players` as the count and maximum.
+    async fn shows(&mut self, state: State, players: Option<(i32, i32)>) {
+        let players = players.map(|(online, max)| PlayerCount { online, max });
+        let expected = Some(ServerStatus { state, players });
+        let shown = self.shown.wait_for(|shown| *shown == expected);
+        timeout(DEADLINE, shown).await.unwrap().unwrap();
     }
 
     async fn stop(self) {
@@ -996,6 +1013,45 @@ async fn failed_restart_posts_a_notifying_message() {
         ])
         .await;
     assert_eq!(world.status("server:").await, "stopped");
+}
+
+#[tokio::test]
+async fn shown_status_follows_the_server_and_its_players() {
+    let world = World::new().await;
+    let mut daemon = world.daemon();
+    daemon.shows(State::Stopped, None).await;
+    world.ok("server-start").await;
+    daemon.shows(State::Starting, None).await;
+    let server = world.connect_mod().await;
+    daemon.shows(State::Running, None).await;
+    server.send(json!({"type": "player_count", "online": 1, "max": 10}));
+    daemon.shows(State::Running, Some((1, 10))).await;
+    drop(server);
+    world.status_becomes("bridge:", "not connected").await;
+    daemon.stop().await;
+
+    // The count of a server that was already running comes with the hello.
+    let mut daemon = world.daemon();
+    daemon.shows(State::Starting, None).await;
+    let stream = UnixStream::connect(world.paths.bridge_socket()).await;
+    let server = Mod::new(stream.unwrap());
+    server.send(json!({
+        "type": "hello", "version": 1, "ready": true, "stopping": false,
+        "players": {"online": 2, "max": 10},
+    }));
+    daemon.shows(State::Running, Some((2, 10))).await;
+    drop(server);
+    world.server_exits();
+    daemon.shows(State::Stopped, None).await;
+}
+
+#[tokio::test]
+async fn nothing_is_shown_if_presence_is_turned_off() {
+    let mut world = World::new().await;
+    world.presence = false;
+    let daemon = world.daemon();
+    let _server = world.started().await;
+    assert_eq!(*daemon.shown.borrow(), None);
 }
 
 #[tokio::test]
