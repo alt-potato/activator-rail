@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
+use crate::discord::Messages;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -39,6 +41,8 @@ pub struct DiscordConfig {
     pub avatar_url: String,
     #[serde(default = "default_presence")]
     pub presence: bool,
+    #[serde(default)]
+    pub messages: Messages,
 }
 
 fn default_presence() -> bool {
@@ -240,6 +244,31 @@ mod tests {
         assert!(load_config(&without).unwrap().discord.presence);
         let off = EXAMPLE.replace("presence = true", "presence = false");
         assert!(!load_config(&off).unwrap().discord.presence);
+    }
+
+    #[test]
+    fn messages_can_be_set_for_some_events() {
+        let set = format!("{EXAMPLE}\n[discord.messages]\nstarting = [\"Soon\"]\n");
+        let messages = load_config(&set).unwrap().discord.messages;
+        assert_eq!(messages.starting.pick(), "Soon");
+        assert_eq!(messages.online.pick(), "Server is online");
+    }
+
+    #[test]
+    fn unusable_messages_are_rejected_with_their_line() {
+        let line = EXAMPLE.lines().count() + 3;
+        for (wrong, expected) in [
+            ("starting = []", "at least one"),
+            ("starting = [\"hunter2\", \"\"]", "blank"),
+            ("starting = \"hunter2\"", "expected a sequence"),
+            ("startin = [\"hunter2\"]", "`startin`"),
+        ] {
+            let text = format!("{EXAMPLE}\n[discord.messages]\n{wrong}\n");
+            let error = format!("{:#}", load_config(&text).unwrap_err());
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains(&format!("line {line}:")), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     #[test]

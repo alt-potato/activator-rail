@@ -88,6 +88,7 @@ Use absolute paths; `~` and variables are not expanded.
 | `discord.channel_id` | the channel to relay |
 | `discord.avatar_url` | avatar for player messages; `{uuid}` is replaced with the player's UUID |
 | `discord.presence` | whether the bot shows the server's state and player count (default true) |
+| `discord.messages` | what the bot says about server events; see [Messages](#messages) |
 
 ### The server command
 
@@ -124,6 +125,23 @@ The bot is offline while the driver is not running.
 
 Player chat, `say`, unexpected stops and slow stops notify.
 Joins, leaves, deaths, advancements, other server state changes and `say-silent` are posted as silent messages.
+
+### Messages
+
+To change what the bot says about an event, list one or more messages for it in `config.toml`:
+
+```toml
+[discord.messages]
+starting = ["Server is starting", "Rolling out the rails..."]
+joined = ["{player} joined the game", "{player} hopped on"]
+```
+
+The events are `starting`, `online`, `stopping`, `stopped`, `restarting`, `stopped_unexpectedly`, `slow_stop`, `joined` and `left`.
+Events left out keep their usual message.
+
+The driver picks a message at random, but not the same one twice in a row if there is another. List a message more than once to make it more likely.
+In `joined` and `left`, `{player}` is replaced with the player's name.
+Discord's markdown works; pings do not.
 
 ## BlueMap
 

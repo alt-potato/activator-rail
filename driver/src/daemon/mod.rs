@@ -153,7 +153,11 @@ impl Daemon {
             control,
             bridge,
             events,
-            outbound: Outbound::start(destinations, config.discord.avatar_url),
+            outbound: Outbound::start(
+                destinations,
+                config.discord.avatar_url,
+                config.discord.messages,
+            ),
             server: config.server,
             server_env: vec![("ACTIVATOR_RAIL_BRIDGE".into(), bridge_variable.into())],
             server_service: service(SERVER_SESSION),

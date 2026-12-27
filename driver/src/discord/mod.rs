@@ -1,4 +1,5 @@
 mod inbound;
+mod messages;
 mod outbound;
 mod presence;
 
@@ -7,6 +8,7 @@ use serde_json::{Value, json};
 use crate::notice::Notice;
 
 pub use inbound::{GameMessage, run, to_game_message};
+pub use messages::Messages;
 pub use outbound::{Destinations, Outbound, bot_url};
 pub use presence::ServerStatus;
 
@@ -16,20 +18,20 @@ const USERNAME_LIMIT: usize = 80;
 const RESERVED_NAMES: [&str; 2] = ["discord", "clyde"];
 
 /// The request body that posts `notice`.
-pub fn payload(notice: &Notice, avatar_template: &str) -> Value {
+pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> Value {
     let content = match notice {
         Notice::PlayerChat { name, text, .. } if is_usable_username(name) => text.clone(),
         Notice::PlayerChat { name, text, .. } => format!("**{}**: {text}", escape_markdown(name)),
-        Notice::Joined(name) => format!("{} joined the game", escape_markdown(name)),
-        Notice::Left(name) => format!("{} left the game", escape_markdown(name)),
+        Notice::Joined(name) => with_player(messages.joined.pick(), name),
+        Notice::Left(name) => with_player(messages.left.pick(), name),
         Notice::Death(text) | Notice::Advancement(text) => escape_markdown(text),
-        Notice::Starting => "Server is starting".into(),
-        Notice::Ready => "Server is online".into(),
-        Notice::Stopping => "Server is stopping".into(),
-        Notice::Stopped => "Server stopped".into(),
-        Notice::Restarting => "Server is restarting".into(),
-        Notice::StoppedUnexpectedly => "Server stopped unexpectedly".into(),
-        Notice::StopSlow => "Server is taking a long time to stop".into(),
+        Notice::Starting => messages.starting.pick().into(),
+        Notice::Ready => messages.online.pick().into(),
+        Notice::Stopping => messages.stopping.pick().into(),
+        Notice::Stopped => messages.stopped.pick().into(),
+        Notice::Restarting => messages.restarting.pick().into(),
+        Notice::StoppedUnexpectedly => messages.stopped_unexpectedly.pick().into(),
+        Notice::StopSlow => messages.slow_stop.pick().into(),
         Notice::Say { text, .. } => text.clone(),
     };
     let mut payload = json!({
@@ -57,6 +59,10 @@ fn is_usable_username(name: &str) -> bool {
             .any(|reserved| lowercase.contains(reserved))
 }
 
+fn with_player(message: &str, name: &str) -> String {
+    message.replace("{player}", &escape_markdown(name))
+}
+
 fn escape_markdown(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -75,6 +81,10 @@ mod tests {
     use super::*;
 
     const AVATARS: &str = "https://avatars.invalid/{uuid}.png";
+
+    fn payload(notice: &Notice, avatar_template: &str) -> Value {
+        super::payload(notice, avatar_template, &Messages::default())
+    }
 
     fn chat(name: &str, text: &str) -> Notice {
         Notice::PlayerChat {
@@ -140,6 +150,38 @@ mod tests {
             (Notice::StopSlow, "Server is taking a long time to stop"),
         ] {
             assert_eq!(content(notice), expected);
+        }
+    }
+
+    #[test]
+    fn server_events_use_the_configured_messages() {
+        let messages: Messages = toml::from_str(
+            r#"
+            starting = ["**1**"]
+            online = ["2"]
+            stopping = ["3"]
+            stopped = ["4"]
+            restarting = ["5"]
+            stopped_unexpectedly = ["6"]
+            slow_stop = ["7"]
+            joined = ["_8_ {player}, {player}"]
+            left = ["9"]
+            "#,
+        )
+        .unwrap();
+        for (notice, expected) in [
+            (Notice::Starting, "**1**"),
+            (Notice::Ready, "2"),
+            (Notice::Stopping, "3"),
+            (Notice::Stopped, "4"),
+            (Notice::Restarting, "5"),
+            (Notice::StoppedUnexpectedly, "6"),
+            (Notice::StopSlow, "7"),
+            (Notice::Joined("a_b".into()), r"_8_ a\_b, a\_b"),
+            (Notice::Left("a_b".into()), "9"),
+        ] {
+            let payload = super::payload(&notice, AVATARS, &messages);
+            assert_eq!(payload["content"], expected, "{notice:?}");
         }
     }
 

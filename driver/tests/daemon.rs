@@ -12,7 +12,7 @@ use std::time::Duration;
 use activator_rail::config::{BlueMapConfig, Config, DiscordConfig, Paths, ServerConfig};
 use activator_rail::control;
 use activator_rail::daemon::{Daemon, DiscordInbound, Timing, termination};
-use activator_rail::discord::{Destinations, GameMessage, ServerStatus};
+use activator_rail::discord::{Destinations, GameMessage, Messages, ServerStatus};
 use activator_rail::lifecycle::State;
 use activator_rail::protocol::PlayerCount;
 use activator_rail::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
@@ -107,6 +107,7 @@ impl World {
                 channel_id: 42,
                 avatar_url: "https://avatars.invalid/{uuid}".into(),
                 presence: self.presence,
+                messages: Messages::default(),
             },
         };
         let timing = Timing {

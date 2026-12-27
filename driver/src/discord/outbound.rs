@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::{error, warn};
 
-use super::payload;
+use super::{Messages, payload};
 use crate::notice::Notice;
 
 const CAPACITY: usize = 200;
@@ -64,6 +64,7 @@ pub struct Outbound {
     /// Absent if no HTTP client could be built, and then nothing is sent.
     queue: Option<watch::Sender<Queue>>,
     avatar_template: String,
+    messages: Messages,
 }
 
 #[derive(Default)]
@@ -103,22 +104,34 @@ impl Timing {
 
 impl Outbound {
     /// Must be called from within a Tokio runtime.
-    pub fn start(destinations: Destinations, avatar_template: String) -> Outbound {
-        Outbound::with_timing(destinations, avatar_template, Timing::default())
+    pub fn start(
+        destinations: Destinations,
+        avatar_template: String,
+        messages: Messages,
+    ) -> Outbound {
+        Outbound::with_timing(destinations, avatar_template, messages, Timing::default())
     }
 
     fn with_timing(
         destinations: Destinations,
         avatar_template: String,
+        messages: Messages,
         timing: Timing,
     ) -> Outbound {
-        Outbound::with_client(Client::builder(), destinations, avatar_template, timing)
+        Outbound::with_client(
+            Client::builder(),
+            destinations,
+            avatar_template,
+            messages,
+            timing,
+        )
     }
 
     fn with_client(
         client: ClientBuilder,
         destinations: Destinations,
         avatar_template: String,
+        messages: Messages,
         timing: Timing,
     ) -> Outbound {
         let client = client
@@ -142,6 +155,7 @@ impl Outbound {
         Outbound {
             queue,
             avatar_template,
+            messages,
         }
     }
 
@@ -152,7 +166,7 @@ impl Outbound {
         };
         let message = Message {
             sender: Sender::of(&notice),
-            body: payload(&notice, &self.avatar_template),
+            body: payload(&notice, &self.avatar_template, &self.messages),
         };
         queue.send_modify(|queue| {
             if queue.waiting.len() == CAPACITY {
@@ -308,7 +322,7 @@ pub(in crate::discord) mod tests {
     }
 
     fn outbound_with(destinations: Destinations, timing: Timing) -> Outbound {
-        Outbound::with_timing(destinations, AVATARS.into(), timing)
+        Outbound::with_timing(destinations, AVATARS.into(), Messages::default(), timing)
     }
 
     fn outbound(server: &MockServer) -> Outbound {
@@ -586,6 +600,7 @@ pub(in crate::discord) mod tests {
             Client::builder().user_agent("\n"),
             both(&server),
             AVATARS.into(),
+            Messages::default(),
             quick(),
         );
         outbound.post(say("one"));
