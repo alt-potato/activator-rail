@@ -17,8 +17,8 @@ const CONTENT_LIMIT: usize = 2000;
 const USERNAME_LIMIT: usize = 80;
 const RESERVED_NAMES: [&str; 2] = ["discord", "clyde"];
 
-/// The request body that posts `notice`.
-pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> Value {
+/// The request body that posts `notice`, or `None` if its message is blank.
+pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> Option<Value> {
     let content = match notice {
         Notice::PlayerChat { name, text, .. } if is_usable_username(name) => text.clone(),
         Notice::PlayerChat { name, text, .. } => format!("**{}**: {text}", escape_markdown(name)),
@@ -34,6 +34,9 @@ pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> V
         Notice::StopSlow => messages.slow_stop.pick().into(),
         Notice::Say { text, .. } => text.clone(),
     };
+    if content.trim().is_empty() {
+        return None;
+    }
     let mut payload = json!({
         "content": content.chars().take(CONTENT_LIMIT).collect::<String>(),
         "allowed_mentions": { "parse": [] },
@@ -47,7 +50,7 @@ pub fn payload(notice: &Notice, avatar_template: &str, messages: &Messages) -> V
     if !notice.notifies() {
         payload["flags"] = SUPPRESS_NOTIFICATIONS.into();
     }
-    payload
+    Some(payload)
 }
 
 // Discord rejects the whole message if the username breaks its rules.
@@ -83,7 +86,7 @@ mod tests {
     const AVATARS: &str = "https://avatars.invalid/{uuid}.png";
 
     fn payload(notice: &Notice, avatar_template: &str) -> Value {
-        super::payload(notice, avatar_template, &Messages::default())
+        super::payload(notice, avatar_template, &Messages::default()).unwrap()
     }
 
     fn chat(name: &str, text: &str) -> Notice {
@@ -180,7 +183,7 @@ mod tests {
             (Notice::Joined("a_b".into()), r"_8_ a\_b, a\_b"),
             (Notice::Left("a_b".into()), "9"),
         ] {
-            let payload = super::payload(&notice, AVATARS, &messages);
+            let payload = super::payload(&notice, AVATARS, &messages).unwrap();
             assert_eq!(payload["content"], expected, "{notice:?}");
         }
     }

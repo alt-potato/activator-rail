@@ -259,7 +259,6 @@ mod tests {
         let line = EXAMPLE.lines().count() + 3;
         for (wrong, expected) in [
             ("starting = []", "at least one"),
-            ("starting = [\"hunter2\", \"\"]", "blank"),
             ("starting = \"hunter2\"", "expected a sequence"),
             ("startin = [\"hunter2\"]", "`startin`"),
         ] {

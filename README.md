@@ -140,6 +140,7 @@ The events are `starting`, `online`, `stopping`, `stopped`, `restarting`, `stopp
 Events left out keep their usual message.
 
 The driver picks a message at random, but not the same one twice in a row if there is another. List a message more than once to make it more likely.
+If it picks a blank message (`""`), it sends nothing, so `stopped = [""]` turns that event's message off. For `stopped_unexpectedly` and `slow_stop`, that includes the notification.
 In `joined` and `left`, `{player}` is replaced with the player's name.
 Discord's markdown works; pings do not.
 

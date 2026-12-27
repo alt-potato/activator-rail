@@ -149,7 +149,7 @@ Everything else is sent and received through a bot, which needs the message cont
 Silent messages set Discord's `SUPPRESS_NOTIFICATIONS` flag.
 
 - Player chat uses the player's name and a head avatar from a configurable URL template.
-- Server events, joins and leaves can each have a list of messages in `config.toml`. One is picked at random, never the same twice in a row if there is another.
+- Server events, joins and leaves can each have a list of messages in `config.toml`. One is picked at random, never the same twice in a row if there is another. A blank one sends nothing.
 - Game messages cannot ping anyone, so players cannot trigger `@everyone`. **(call)**
 - Messages from bots and webhooks are ignored, which prevents echo loops.
 - Discord messages appear in game with the author's display name. Line breaks become spaces, and attachments appear as links.

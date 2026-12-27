@@ -159,14 +159,17 @@ impl Outbound {
         }
     }
 
-    /// Queues `notice`, dropping the oldest waiting message if the queue is full.
+    /// Queues `notice` unless its message is blank, dropping the oldest waiting message if the queue is full.
     pub fn post(&self, notice: Notice) {
         let Some(queue) = &self.queue else {
             return;
         };
+        let Some(body) = payload(&notice, &self.avatar_template, &self.messages) else {
+            return;
+        };
         let message = Message {
             sender: Sender::of(&notice),
-            body: payload(&notice, &self.avatar_template, &self.messages),
+            body,
         };
         queue.send_modify(|queue| {
             if queue.waiting.len() == CAPACITY {
@@ -437,6 +440,19 @@ pub(in crate::discord) mod tests {
         assert_eq!(sent, [bot, ("/api/webhooks/1/secret-token", None), bot]);
         let agent = requests[0].headers["User-Agent"].to_str().unwrap();
         assert!(agent.starts_with("DiscordBot ("), "{agent}");
+    }
+
+    #[tokio::test]
+    async fn blank_messages_are_not_sent() {
+        let server = MockServer::start().await;
+        accept(&server).await;
+        let messages = toml::from_str("joined = [\"\"]\nstopped = [\" \\n\"]").unwrap();
+        let outbound = Outbound::with_timing(both(&server), AVATARS.into(), messages, quick());
+        outbound.post(Notice::Joined("Steve".into()));
+        outbound.post(Notice::Stopped);
+        outbound.post(Notice::Left("Steve".into()));
+        outbound.flush(PATIENT).await;
+        assert_eq!(received(&server).await, ["Steve left the game"]);
     }
 
     #[test]

@@ -28,7 +28,8 @@ avatar_url = "https://mc-heads.net/avatar/{uuid}"
 presence = true
 
 # What the bot says about each event, picked at random. Events left out keep
-# their usual message. The others are stopped, restarting and slow_stop.
+# their usual message, and a blank one ("") sends nothing. The other events are
+# stopped, restarting and slow_stop.
 # [discord.messages]
 # starting = ["Server is starting", "Rolling out the rails..."]
 # online = ["Server is online", "All aboard!"]

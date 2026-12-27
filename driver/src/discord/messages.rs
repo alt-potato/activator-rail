@@ -35,7 +35,7 @@ impl Default for Messages {
     }
 }
 
-/// Messages to pick from at random. There is at least one.
+/// Messages to pick from at random. There is at least one. Blank ones are not sent.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "Vec<String>")]
 pub struct Choices {
@@ -70,9 +70,6 @@ impl TryFrom<Vec<String>> for Choices {
     fn try_from(texts: Vec<String>) -> Result<Choices, String> {
         if texts.is_empty() {
             return Err("expected at least one message".into());
-        }
-        if texts.iter().any(|text| text.trim().is_empty()) {
-            return Err("a message is blank".into());
         }
         if texts
             .iter()
@@ -124,9 +121,6 @@ mod tests {
     #[test]
     fn messages_discord_would_refuse_are_rejected() {
         assert!(choices(&[]).unwrap_err().contains("at least one"));
-        for blank in ["", " \n"] {
-            assert!(choices(&["a", blank]).unwrap_err().contains("blank"));
-        }
         assert!(choices(&[&"é".repeat(2000)]).is_ok());
         let error = choices(&["a", &"é".repeat(2001)]).unwrap_err();
         assert!(error.contains("2000 characters"), "{error}");
