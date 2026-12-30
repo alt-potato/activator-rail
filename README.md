@@ -82,7 +82,7 @@ Use absolute paths; `~` and variables are not expanded.
 | `server.directory` | the server's folder |
 | `server.command` | the command that starts the server, one argument per item |
 | `server.slow_stop_minutes` | how long a stop may take before Discord is warned (default 5) |
-| `server.restart_times` | when to restart the server each day; see [Daily restart](#daily-restart) |
+| `server.restart_times` | when to restart the server; see [Scheduled restarts](#scheduled-restarts) |
 | `bluemap.directory` | the folder BlueMap runs in |
 | `bluemap.command` | the command that starts BlueMap |
 | `bluemap.health_url` | a map URL that `status` requests |
@@ -174,7 +174,7 @@ joined = ["{player} joined the game", "{player} hopped on"]
 | `starting`, `online` | the server is starting, or players can join |
 | `stopping`, `stopped` | the server is stopping, or has stopped |
 | `restarting` | `server-restart` restarts the server |
-| `restarting_scheduled` | the daily restart or `server-restart-if-empty` restarts the server |
+| `restarting_scheduled` | a scheduled restart or `server-restart-if-empty` restarts the server |
 | `restart_skipped` | the same, but nothing is done because players are online |
 | `stopped_unexpectedly` | the server ended without being asked to |
 | `slow_stop` | a stop is taking longer than `server.slow_stop_minutes` |
@@ -269,7 +269,7 @@ Other keys go to the server, so `Ctrl-c` shuts it down.
 
 BlueMap's console is at `tmux -L activator-rail attach -t bluemap`.
 
-## Daily restart
+## Scheduled restarts
 
 The driver restarts the server at each of `server.restart_times`, in the host's time zone:
 
@@ -277,9 +277,11 @@ The driver restarts the server at each of `server.restart_times`, in the host's 
 restart_times = ["05:00"]
 ```
 
-List several times to restart more than once a day. Without the setting, or with `[]`, the server is never restarted by itself.
+This is every day at 05:00. For once a week, put a weekday in front: `"Mon 05:00"`.
+The weekdays are `Mon`, `Tue`, `Wed`, `Thu`, `Fri`, `Sat` and `Sun`.
+List several times to restart at each of them. Without the setting, or with `[]`, the server is never restarted by itself.
 
-If players are online, that restart is skipped, and a message in game and on Discord says so.
+If players are online, that restart is skipped until the next listed time, and a message in game and on Discord says so.
 A restart missed while the driver was not running is not made up.
 If the server is stopped or the mod is not connected, nothing is restarted and the driver's log says why.
 

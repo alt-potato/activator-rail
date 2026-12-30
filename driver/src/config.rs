@@ -254,13 +254,14 @@ mod tests {
     }
 
     #[test]
-    fn restart_times_are_times_of_day() {
+    fn restart_times_are_times_of_day_or_week() {
         let usual = "restart_times = [\"05:00\"]\n";
         assert!(EXAMPLE.contains(usual));
         for right in [
             "",
             "restart_times = []\n",
             "restart_times = [\"00:00\", \"23:59\"]\n",
+            "restart_times = [\"Mon 05:00\", \"sun 23:59\"]\n",
         ] {
             load_config(&EXAMPLE.replace(usual, right)).unwrap();
         }
@@ -268,6 +269,9 @@ mod tests {
         let line = format!("line {}:", index.unwrap() + 1);
         for wrong in [
             "[\"24:00\"]",
+            "[\"Mon\"]",
+            "[\"Mon 24:00\"]",
+            "[\"74656 05:00\"]",
             "[\"74656\"]",
             "[\"\"]",
             "[74656]",

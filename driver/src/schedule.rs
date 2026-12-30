@@ -1,37 +1,49 @@
-//! Times of day at which the server is restarted.
+//! Times at which the server is restarted.
 
+use std::iter::successors;
 use std::time::Duration;
 
 use jiff::ZonedDateTime;
-use jiff::civil::Time;
+use jiff::civil::{Time, Weekday};
+use jiff::fmt::strtime;
 use serde::{Deserialize, Deserializer, de::Error};
 use tokio::time::sleep;
 
 // The clock or the time zone may be changed during a longer wait.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
-/// Times of day such as "05:00", in the host's time zone.
+/// Times such as "05:00" for every day or "Mon 05:00" for every week, in the host's time zone.
 #[derive(Debug, Clone, Default)]
-pub struct Times(Vec<Time>);
+pub struct Times(Vec<(Option<Weekday>, Time)>);
+
+fn parse(text: &str) -> Result<(Option<Weekday>, Time), jiff::Error> {
+    let parsed = strtime::parse("%a %H:%M", text).or_else(|_| strtime::parse("%H:%M", text))?;
+    Ok((parsed.weekday(), parsed.to_time()?))
+}
 
 impl<'de> Deserialize<'de> for Times {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Times, D::Error> {
         Vec::<String>::deserialize(deserializer)?
             .iter()
-            .map(|text| Time::strptime("%H:%M", text))
+            .map(|text| parse(text))
             .collect::<Result<_, _>>()
             .map(Times)
             // The parser's own message would quote the file.
-            .map_err(|_| D::Error::custom("a time must look like \"05:00\""))
+            .map_err(|_| D::Error::custom("a time must look like \"05:00\" or \"Mon 05:00\""))
     }
 }
 
 impl Times {
     fn first_after(&self, moment: &ZonedDateTime) -> Option<ZonedDateTime> {
-        let days = [Some(moment.date()), moment.date().tomorrow().ok()];
-        days.into_iter()
-            .flatten()
-            .flat_map(|day| self.0.iter().map(move |time| day.to_datetime(*time)))
+        // The same weekday comes again after seven days.
+        successors(Some(moment.date()), |day| day.tomorrow().ok())
+            .take(8)
+            .flat_map(|day| {
+                self.0
+                    .iter()
+                    .filter(move |(weekday, _)| weekday.is_none_or(|it| it == day.weekday()))
+                    .map(move |(_, time)| day.to_datetime(*time))
+            })
             .filter_map(|due| due.to_zoned_datetime(moment.time_zone().clone()).ok())
             .filter(|due| due > moment)
             .min()
@@ -118,6 +130,20 @@ mod tests {
         assert_eq!(
             runs(times, "2026-12-30T12:00[America/New_York]", 48).await,
             ["30 17:30", "31 05:00", "31 17:30", "01 05:00"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runs_every_week_on_a_weekday() {
+        // A Wednesday, after that day's time.
+        let start = "2026-12-30T12:00[America/New_York]";
+        assert_eq!(
+            runs(times(&["Wed 05:00"]), start, 15 * 24).await,
+            ["06 05:00", "13 05:00"]
+        );
+        assert_eq!(
+            runs(times(&["Mon 05:00", "Thu 17:30"]), start, 8 * 24).await,
+            ["31 17:30", "04 05:00"]
         );
     }
 

@@ -18,7 +18,7 @@ It replaces a pair of shell scripts and an in-game Discord mod, which fail in th
 - Relay chat both ways between one Discord channel and the game, choosing per message whether it notifies.
 - Report every server stop, including crashes.
 - Start, stop and restart the server without races.
-- Restart once a day if nobody is online.
+- Restart at set times, daily or weekly, if nobody is online.
 - Attach to the live server console.
 - Run a standalone BlueMap instance.
 - Control everything through `activator-rail msg <command>`.
@@ -91,9 +91,9 @@ States: `stopped`, `starting`, `running`, `stopping`.
 
 The daemon does not start Minecraft when the daemon itself starts. **(call)** This way, updating the driver cannot revive a server that was stopped on purpose.
 
-### Daily restart
+### Scheduled restarts
 
-The driver does the same as `server-restart-if-empty` at each time listed in `server.restart_times`, in the host's time zone. **(call)** This replaced a systemd timer, so that the time is set in `config.toml` with everything else.
+The driver does the same as `server-restart-if-empty` at each time listed in `server.restart_times`, in the host's time zone. A time is daily, or weekly if it has a weekday. **(call)** This replaced a systemd timer, so that the time is set in `config.toml` with everything else.
 
 If players are online, the restart is skipped until the next listed time and a short message in game and on Discord says so. If the mod is not connected, the player count is unknown, so the restart is skipped and the driver logs an error.
 
