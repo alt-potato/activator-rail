@@ -7,5 +7,6 @@ pub mod lifecycle;
 pub mod notice;
 pub mod process;
 pub mod protocol;
+pub mod schedule;
 pub mod session;
 pub mod socket;

@@ -109,7 +109,7 @@ impl Commands<'_> {
         }
     }
 
-    async fn restart_if_empty(&self) -> Result<String> {
+    pub async fn restart_if_empty(&self) -> Result<String> {
         let mut seen = self.state.clone();
         let state = *seen.borrow_and_update();
         if matches!(state, State::Stopped | State::Stopping { .. }) {

@@ -93,9 +93,9 @@ The daemon does not start Minecraft when the daemon itself starts. **(call)** Th
 
 ### Daily restart
 
-A systemd timer runs `activator-rail msg server-restart-if-empty` once a day. **(call)** This needs no scheduler in the driver.
+The driver does the same as `server-restart-if-empty` at each time listed in `server.restart_times`, in the host's time zone. **(call)** This replaced a systemd timer, so that the time is set in `config.toml` with everything else.
 
-If players are online, the restart is skipped until the next day and a short message in game and on Discord says so. If the mod is not connected, the player count is unknown, so the restart is skipped and the command returns an error.
+If players are online, the restart is skipped until the next listed time and a short message in game and on Discord says so. If the mod is not connected, the player count is unknown, so the restart is skipped and the driver logs an error.
 
 ### Host shutdown
 

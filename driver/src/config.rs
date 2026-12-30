@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::discord::{Messages, StatusTexts};
 use crate::notice::Event;
+use crate::schedule::Times;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,9 @@ pub struct ServerConfig {
     pub command: Vec<String>,
     #[serde(default = "default_slow_stop_minutes")]
     pub slow_stop_minutes: u64,
+    /// When to restart the server unless players are online.
+    #[serde(default)]
+    pub restart_times: Times,
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,6 +251,33 @@ mod tests {
         let without = EXAMPLE.replace("slow_stop_minutes = 5\n", "");
         assert_ne!(without, EXAMPLE);
         assert_eq!(load_config(&without).unwrap().server.slow_stop_minutes, 5);
+    }
+
+    #[test]
+    fn restart_times_are_times_of_day() {
+        let usual = "restart_times = [\"05:00\"]\n";
+        assert!(EXAMPLE.contains(usual));
+        for right in [
+            "",
+            "restart_times = []\n",
+            "restart_times = [\"00:00\", \"23:59\"]\n",
+        ] {
+            load_config(&EXAMPLE.replace(usual, right)).unwrap();
+        }
+        let index = EXAMPLE.lines().position(|line| line == usual.trim());
+        let line = format!("line {}:", index.unwrap() + 1);
+        for wrong in [
+            "[\"24:00\"]",
+            "[\"74656\"]",
+            "[\"\"]",
+            "[74656]",
+            "\"74656\"",
+        ] {
+            let text = EXAMPLE.replace(usual, &format!("restart_times = {wrong}\n"));
+            let error = format!("{:#}", load_config(&text).unwrap_err());
+            assert!(error.contains(&line), "{error}");
+            assert!(!error.contains("74656"), "{error}");
+        }
     }
 
     #[test]

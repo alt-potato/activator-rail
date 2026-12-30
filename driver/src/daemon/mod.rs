@@ -9,6 +9,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use jiff::ZonedDateTime;
 use reqwest::Client;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -21,6 +22,7 @@ use crate::config::{BlueMapConfig, Config, Paths, Secrets, ServerConfig};
 use crate::control;
 use crate::discord::{self, Destinations, GameMessage, Outbound, ServerStatus, bot_url};
 use crate::protocol::{FromMod, ToMod};
+use crate::schedule::Schedule;
 use crate::session::{BLUEMAP_SESSION, SERVER_SESSION, Session, TMUX_LIMIT};
 use crate::socket::{self, SocketFile};
 use commands::Commands;
@@ -185,6 +187,7 @@ impl Daemon {
             if adopted { "running" } else { "stopped" }
         );
 
+        let restart_times = self.server.restart_times.clone();
         let (requests, received) = mpsc::channel(CHANNEL_CAPACITY);
         let supervisor = Supervisor::new(
             adopted,
@@ -209,10 +212,25 @@ impl Daemon {
             web: Client::builder().build(),
         };
         let answering = control::serve(&self.control, |line| commands.run(line));
+        let mut schedule = Schedule::new(restart_times, ZonedDateTime::now);
+        let restarting = async {
+            loop {
+                schedule.next().await;
+                match commands.restart_if_empty().await {
+                    Ok(outcome) => info!("scheduled restart: {outcome}"),
+                    Err(error) => warn!("scheduled restart: {error:#}"),
+                }
+            }
+        };
         // Everything but the supervisor can be interrupted at any point.
         tokio::select! {
             () = supervisor.run(self.events, received, shutdown) => {}
-            _ = async { tokio::join!(answering, relay(inbound.messages, &self.bridge), showing) } => {}
+            _ = async { tokio::join!(
+                answering,
+                relay(inbound.messages, &self.bridge),
+                showing,
+                restarting,
+            ) } => {}
         }
 
         info!("stopping, the server and BlueMap are left as they are");

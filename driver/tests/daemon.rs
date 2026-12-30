@@ -16,6 +16,7 @@ use activator_rail::discord::{Destinations, GameMessage, Messages, ServerStatus,
 use activator_rail::lifecycle::State;
 use activator_rail::notice::Event;
 use activator_rail::protocol::PlayerCount;
+use activator_rail::schedule::Times;
 use activator_rail::session::{BLUEMAP_SESSION, SERVER_SESSION, Session};
 use common::{DEADLINE, Tmux, command, wait_for_file};
 use nix::sys::signal::{Signal, kill, raise};
@@ -98,6 +99,7 @@ impl World {
                 directory: self.server_directory.clone(),
                 command: command(&["sh", "-c", SERVER_SCRIPT]),
                 slow_stop_minutes: self.slow_stop_minutes,
+                restart_times: Times::default(),
             },
             bluemap: BlueMapConfig {
                 directory: self.tmux.dir.path().into(),

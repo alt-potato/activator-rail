@@ -7,6 +7,8 @@ command = [
     "nogui",
 ]
 slow_stop_minutes = 5
+# In the host's time zone. Skipped if players are online.
+restart_times = ["05:00"]
 
 [bluemap]
 directory = "/home/minecraft/bluemap"

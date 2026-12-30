@@ -58,7 +58,7 @@ Edit both files in `~/.config/activator-rail/` (see below), then start the drive
 ```sh
 loginctl enable-linger "$USER"
 systemctl --user daemon-reload
-systemctl --user enable --now activator-rail.service activator-rail-restart.timer activator-rail-host-shutdown.service
+systemctl --user enable --now activator-rail.service activator-rail-host-shutdown.service
 ```
 
 Then give your services time to save the world when the host shuts down; the system's default is two minutes:
@@ -82,6 +82,7 @@ Use absolute paths; `~` and variables are not expanded.
 | `server.directory` | the server's folder |
 | `server.command` | the command that starts the server, one argument per item |
 | `server.slow_stop_minutes` | how long a stop may take before Discord is warned (default 5) |
+| `server.restart_times` | when to restart the server each day; see [Daily restart](#daily-restart) |
 | `bluemap.directory` | the folder BlueMap runs in |
 | `bluemap.command` | the command that starts BlueMap |
 | `bluemap.health_url` | a map URL that `status` requests |
@@ -173,8 +174,8 @@ joined = ["{player} joined the game", "{player} hopped on"]
 | `starting`, `online` | the server is starting, or players can join |
 | `stopping`, `stopped` | the server is stopping, or has stopped |
 | `restarting` | `server-restart` restarts the server |
-| `restarting_scheduled` | `server-restart-if-empty` restarts the server, as it does each day |
-| `restart_skipped` | `server-restart-if-empty` does nothing because players are online |
+| `restarting_scheduled` | the daily restart or `server-restart-if-empty` restarts the server |
+| `restart_skipped` | the same, but nothing is done because players are online |
 | `stopped_unexpectedly` | the server ended without being asked to |
 | `slow_stop` | a stop is taking longer than `server.slow_stop_minutes` |
 | `joined`, `left` | a player joins or leaves |
@@ -270,12 +271,25 @@ BlueMap's console is at `tmux -L activator-rail attach -t bluemap`.
 
 ## Daily restart
 
-`activator-rail-restart.timer` runs `server-restart-if-empty` at 05:00, in the host's time zone.
-To change the time, edit `~/.config/systemd/user/activator-rail-restart.timer` and run `systemctl --user daemon-reload`.
+The driver restarts the server at each of `server.restart_times`, in the host's time zone:
 
-If players are online, that day's restart is skipped, and a message in game and on Discord says so.
-A run missed while the host was off is not made up.
-If the server is stopped or the mod is not connected, nothing is restarted and `activator-rail-restart.service` is marked as failed.
+```toml
+restart_times = ["05:00"]
+```
+
+List several times to restart more than once a day. Without the setting, or with `[]`, the server is never restarted by itself.
+
+If players are online, that restart is skipped, and a message in game and on Discord says so.
+A restart missed while the driver was not running is not made up.
+If the server is stopped or the mod is not connected, nothing is restarted and the driver's log says why.
+
+Earlier versions used a systemd timer instead. When updating from one, set `restart_times` and remove the timer:
+
+```sh
+systemctl --user disable --now activator-rail-restart.timer
+rm ~/.config/systemd/user/activator-rail-restart.{service,timer}
+systemctl --user daemon-reload
+```
 
 ## Shutting down the host
 
