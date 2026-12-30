@@ -155,6 +155,9 @@ The events are `chat`, `death`, `advancement` and those listed under [Messages](
 With `notify = []`, no event notifies.
 `say` always notifies and `say-silent` never does.
 
+With the Hardcore Revival mod, a death is posted only once the player is really dead, not when knocked out.
+The message is then the one for what knocked the player out, instead of "was not rescued in time".
+
 ### Messages
 
 To change what the bot says about an event, list one or more messages for it in `config.toml`:

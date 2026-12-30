@@ -2,9 +2,13 @@ package activatorrail.bridge;
 
 import com.mojang.brigadier.ParseResults;
 import com.mojang.brigadier.context.ParsedCommandNode;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import net.minecraft.advancements.DisplayInfo;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
@@ -29,6 +33,10 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 public final class GameEvents {
     private static final int PLAYER_COUNT_INTERVAL_TICKS = 20;
 
+    private static final ResourceLocation NOT_RESCUED_IN_TIME =
+        new ResourceLocation("hardcorerevival", "not_rescued_in_time");
+
+    private final Map<UUID, String> preventedDeaths = new HashMap<>();
     private final ActivatorRailBridge bridge;
     private final GameActions actions;
 
@@ -93,10 +101,27 @@ public final class GameEvents {
         }
     }
 
-    @SubscribeEvent(priority = EventPriority.LOWEST)
+    /**
+     * Hardcore Revival cancels a player's death and knocks the player out instead. If nobody comes to the rescue,
+     * the player then dies of that alone, so what caused the knockout is reported in its place.
+     */
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public void onDeath(LivingDeathEvent event) {
-        if (isRealPlayer(event.getEntity()) && isAnnouncedToEveryone(event.getEntity())) {
-            bridge.send(Messages.death(event.getEntity().getCombatTracker().getDeathMessage().getString()));
+        if (!isRealPlayer(event.getEntity())) {
+            return;
+        }
+        UUID player = event.getEntity().getUUID();
+        String text = event.getEntity().getCombatTracker().getDeathMessage().getString();
+        if (event.isCanceled()) {
+            preventedDeaths.put(player, text);
+            return;
+        }
+        String cause = preventedDeaths.remove(player);
+        if (cause != null && event.getSource().typeHolder().is(NOT_RESCUED_IN_TIME)) {
+            text = cause;
+        }
+        if (isAnnouncedToEveryone(event.getEntity())) {
+            bridge.send(Messages.death(text));
         }
     }
 
